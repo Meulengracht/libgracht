@@ -31,18 +31,6 @@
 
 extern int init_client_with_socket_link(gracht_client_t** clientOut);
 
-void test_utils_event_myevent_invocation(gracht_client_t* client, const int n)
-{
-    (void)client;
-    (void)n;
-}
-
-void test_utils_event_transfer_status_invocation(gracht_client_t* client, const struct test_transfer_status* transfer_status)
-{
-    (void)client;
-    (void)transfer_status;
-}
-
 static char* testMsg = "hello from wm_client!";
 
 int main(int argc, char **argv)
@@ -62,9 +50,6 @@ int main(int argc, char **argv)
     if (code) {
         return code;
     }
-
-    // register protocols
-    gracht_client_register_protocol(client, &test_utils_client_protocol);
 
     // run test
     for (i = 0; i < NUM_PARALLEL_CALLS; i++) {

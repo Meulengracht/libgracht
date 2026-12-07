@@ -291,8 +291,21 @@ def get_service_callback_name(service: ServiceObject, cb):
     return service.get_namespace() + "_" + service.get_name() + "_" + cb.get_name() + "_invocation"
 
 
-def get_client_event_callback_name(service: ServiceObject, evt):
-    return service.get_namespace() + "_" + service.get_name() + "_event_" + evt.get_name() + "_invocation"
+def get_client_events_struct_name(service: ServiceObject):
+    return f"struct {service.get_namespace()}_{service.get_name()}_client_events"
+
+
+def get_client_protocol_name(service: ServiceObject):
+    return f"{service.get_namespace()}_{service.get_name()}_client_protocol"
+
+
+def get_client_register_prototype(service: ServiceObject):
+    return (f"int {service.get_namespace()}_{service.get_name()}_client_register("
+            f"gracht_client_t* client, const {get_client_events_struct_name(service)}* events)")
+
+
+def get_client_unregister_prototype(service: ServiceObject):
+    return f"void {service.get_namespace()}_{service.get_name()}_client_unregister(gracht_client_t* client)"
 
 
 def get_service_internal_callback_name(service: ServiceObject, act):
@@ -1384,7 +1397,7 @@ def write_client_callback_array(service: ServiceObject, outfile: CodeWriter):
         outfile.write(" },\n")
     outfile.write("};\n\n")
 
-    outfile.write(f"gracht_protocol_t {service.get_namespace()}_{service.get_name()}_client_protocol = ")
+    outfile.write(f"static gracht_protocol_t {get_client_protocol_name(service)} = ")
     outfile.write(f"GRACHT_PROTOCOL_INIT_FLAGS({str(service.get_id())}, \""
                   + f"{service.get_namespace().lower()}_{service.get_name().lower()}"
                   + f"\", {get_protocol_flags(service)}, {callback_array_size}, {callback_array_name});\n\n")
@@ -1464,7 +1477,8 @@ def write_client_deserializer(service: ServiceObject, evt: EventObject, outfile)
 
 def write_client_deserializer_prototype(service: ServiceObject, evt: EventObject, outfile):
     outfile.write(
-        f"void {get_service_internal_callback_name(service, evt)}(gracht_client_t* __client, gracht_buffer_t* __buffer)")
+        f"static void {get_service_internal_callback_name(service, evt)}(gracht_client_t* __client, "
+        f"gracht_buffer_t* __buffer, const void* __events, void* __context)")
 
 
 def write_client_deserializer_body(service: ServiceObject, evt: EventObject, outfile: CodeWriter):
@@ -1472,7 +1486,11 @@ def write_client_deserializer_body(service: ServiceObject, evt: EventObject, out
     outfile.indent_inc()
 
     # write pre-definition
+    outfile.writeln(f"const {get_client_events_struct_name(service)}* __table = __events;")
     write_deserializer_prologue(service, evt.get_params(), outfile)
+
+    # an event without a handler is dropped before it is decoded
+    outfile.writeln(f"if (__table == NULL || __table->{evt.get_name()} == NULL) return;")
 
     # write deserializer calls
     for param in evt.get_params():
@@ -1480,7 +1498,7 @@ def write_client_deserializer_body(service: ServiceObject, evt: EventObject, out
         outfile.writeln("if (__buffer->error) goto cleanup;")
 
     # write invocation line
-    outfile.write(f"{get_client_event_callback_name(service, evt)}(__client")
+    outfile.write(f"__table->{evt.get_name()}(__client, __context")
     write_deserializer_invocation_members(service, evt.get_params(), outfile)
     outfile.append(");\n")
 
@@ -1635,11 +1653,44 @@ class CGenerator:
                 outfile.write("    " + self.get_function_status_prototype(service, func) + ";\n")
         outfile.write("\n")
 
-    def define_client_service_extern(self, service, outfile):
+    def define_client_events(self, service, outfile):
         if len(service.get_events()) == 0:
             return
-        outfile.write(
-            f"    extern gracht_protocol_t {service.get_namespace()}_{service.get_name()}_client_protocol;\n\n")
+        outfile.write("    /**\n")
+        outfile.write("     * The event table of the protocol. Register it on a client with\n")
+        outfile.write(f"     * {service.get_namespace()}_{service.get_name()}_client_register. Each handler gets the client\n")
+        outfile.write("     * the event arrived on and the context the client was created with.\n")
+        outfile.write("     * A NULL handler drops its event. The table must stay valid while it\n")
+        outfile.write("     * is registered.\n")
+        outfile.write("     */\n")
+        outfile.write(f"    {get_client_events_struct_name(service)} {{\n")
+        for evt in service.get_events():
+            outfile.write(f"        {self.get_client_handler_member(service, evt)};\n")
+        outfile.write("    };\n\n")
+        outfile.write(f"    {get_client_register_prototype(service)};\n")
+        outfile.write(f"    {get_client_unregister_prototype(service)};\n\n")
+
+    def define_client_register(self, service, outfile: CodeWriter):
+        if len(service.get_events()) == 0:
+            return
+        outfile.writeln(get_client_register_prototype(service))
+        outfile.writeln("{")
+        outfile.indent_inc()
+        outfile.writeln("if (events == NULL) {")
+        outfile.writeln("    errno = EINVAL;")
+        outfile.writeln("    return -1;")
+        outfile.writeln("}")
+        outfile.writeln(f"return gracht_client_register_protocol(client, &{get_client_protocol_name(service)}, events);")
+        outfile.indent_dec()
+        outfile.writeln("}")
+        outfile.writeln("")
+        outfile.writeln(get_client_unregister_prototype(service))
+        outfile.writeln("{")
+        outfile.indent_inc()
+        outfile.writeln(f"gracht_client_unregister_protocol(client, &{get_client_protocol_name(service)});")
+        outfile.indent_dec()
+        outfile.writeln("}")
+        outfile.writeln("")
 
     def define_server_service_extern(self, service, outfile):
         if len(service.get_functions()) == 0:
@@ -1760,13 +1811,12 @@ class CGenerator:
                                                             CONST.TYPENAME_CASE_FUNCTION_CALL) + ";\n")
         return
 
-    def get_client_callback_prototype(self, service, evt):
-        prototype = "void " + get_client_event_callback_name(service, evt) + "("
-        prototype = prototype + "gracht_client_t* client"
+    def get_client_handler_member(self, service, evt):
+        member = f"void (*{evt.get_name()})(gracht_client_t* client, void* context"
         if len(evt.get_params()) > 0:
-            prototype = prototype + ", " + get_parameter_string(service, evt.get_params(),
-                                                                CONST.TYPENAME_CASE_FUNCTION_CALL, False)
-        return prototype + ")"
+            member = member + ", " + get_parameter_string(service, evt.get_params(),
+                                                          CONST.TYPENAME_CASE_FUNCTION_CALL, False)
+        return member + ")"
 
     def write_server_response_prototypes(self, service, outfile):
         if len(service.get_functions()) > 0:
@@ -1799,10 +1849,7 @@ class CGenerator:
             outfile.write("     * that will be called when a message is received.\n")
             outfile.write("     */\n")
             for cb in callbacks:
-                if isinstance(cb, EventObject):
-                    outfile.write("    " + self.get_client_callback_prototype(service, cb) + ";\n")
-                else:
-                    outfile.write("    " + self.get_server_callback_prototype(service, cb) + ";\n")
+                outfile.write("    " + self.get_server_callback_prototype(service, cb) + ";\n")
             outfile.write("\n")
 
     def generate_shared_header(self, service, directory):
@@ -1833,9 +1880,8 @@ class CGenerator:
             define_headers(["<gracht/client.h>"], cout)
             include_shared_header(service, cout)
             write_c_guard_start(cout)
-            self.write_callback_prototypes(service, service.get_events(), cout)
+            self.define_client_events(service, cout)
             self.define_prototypes(service, cout)
-            self.define_client_service_extern(service, cout)
             write_c_guard_end(cout)
             write_header_guard_end(file_name, cout)
         return
@@ -1852,6 +1898,7 @@ class CGenerator:
             write_client_api(service, cout)
             write_client_callback_array(service, cout)
             write_client_deserializers(service, cout)
+            self.define_client_register(service, cout)
             self.define_client_functions(service, cout)
         return
 

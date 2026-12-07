@@ -41,7 +41,7 @@ DESERIALIZE_VALUE(int, int)
 
 void __gracht_subscribe_internal(struct gracht_message* __message, gracht_buffer_t* __buffer);
 void __gracht_unsubscribe_internal(struct gracht_message* __message, gracht_buffer_t* __buffer);
-void __gracht_error_internal(gracht_client_t* __client, gracht_buffer_t* __buffer);
+void __gracht_error_internal(gracht_client_t* __client, gracht_buffer_t* __buffer, const void* __events, void* __context);
 
 static gracht_protocol_function_t client_control_callbacks[1] = {
     { SERVICE_GRACHT_CONTROL_EVENT_ERROR_ID, __gracht_error_internal },
@@ -59,10 +59,12 @@ extern int gracht_server_get_buffer(gracht_server_t*, gracht_buffer_t*);
 extern int gracht_server_send_event(gracht_server_t*, gracht_conn_t client, gracht_buffer_t*, unsigned int flags);
 extern int gracht_server_broadcast_event(gracht_server_t*, gracht_buffer_t*, unsigned int flags);
 
-void __gracht_error_internal(gracht_client_t* __client, gracht_buffer_t* __buffer)
+void __gracht_error_internal(gracht_client_t* __client, gracht_buffer_t* __buffer, const void* __events, void* __context)
 {
     uint32_t __messageId;
     int __errorCode;
+    (void)__events;
+    (void)__context;
     __messageId = deserialize_uint32_t(__buffer);
     __errorCode = deserialize_int(__buffer);
     if (__buffer->error) return;

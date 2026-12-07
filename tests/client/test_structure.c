@@ -82,9 +82,6 @@ int main(void)
         return code;
     }
 
-    // register protocols
-    gracht_client_register_protocol(client, &test_utils_client_protocol);
-
     code = __test_transfer(client);
     if (code) {
         printf("transfer: failed\n");
@@ -107,14 +104,3 @@ int main(void)
     return 0;
 }
 
-void test_utils_event_myevent_invocation(gracht_client_t* client, const int n)
-{
-    (void)client;
-    (void)n;
-}
-
-void test_utils_event_transfer_status_invocation(gracht_client_t* client, const struct test_transfer_status* transfer_status)
-{
-    (void)client;
-    (void)transfer_status;
-}

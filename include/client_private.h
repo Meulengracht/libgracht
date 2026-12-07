@@ -28,7 +28,8 @@
 // forward declarations
 struct gracht_client;
 
-// Callback prototype
-typedef void (*client_invoke_t)(struct gracht_client*, gracht_buffer_t*);
+// Decodes one event and calls its handler in events, the event table the
+// protocol was registered with. context is the context of the client.
+typedef void (*client_invoke_t)(struct gracht_client*, gracht_buffer_t*, const void* events, void* context);
 
 #endif // !__CLIENT_PRIVATE_H__

@@ -127,7 +127,7 @@ int main(void)
             writer.writeln(generator.get_server_callback_prototype(service, function) + ";")
             write_server_deserializer(service, function, writer)
             event = next(event for event in service.get_events() if event.get_name() == "myevent")
-            writer.writeln(generator.get_client_callback_prototype(service, event) + ";")
+            generator.define_client_events(service, writer)
             write_client_deserializer(service, event, writer)
             Path(directory, "codec_helpers.h").write_text(helpers.getvalue())
             executable = Path(directory, "codec-test")
@@ -279,6 +279,37 @@ int main(void)
             self.assertIn("gracht_client_get_buffer", calculator_client)
             self.assertIn("gracht_client_invoke", calculator_client)
             self.assertIn("GRACHT_PROTOCOL_INIT", calculator_client)
+
+
+    def test_client_register_names_are_reserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ("client_register", "client_unregister"):
+                path = Path(directory, "service.gr")
+                path.write_text(f"namespace test\nservice ping (1) {{\n    func {name}() : () = 1;\n}}\n")
+                with self.assertRaises(SystemExit):
+                    parse_services(path)
+
+    def test_generated_client_has_event_table(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service_path = Path(directory, "service.gr")
+            service_path.write_text(
+                "namespace test\nservice ping (0x1234) {\n    func ping() : () = 1;\n    event pong : (int value) = 2;\n}\n")
+            args = argparse.Namespace(trace=False, service=str(service_path), include=None, out=directory,
+                                      client=True, server=True, lang_c=True)
+            service_parser.main(args)
+            header = Path(directory, "test_ping_service_client.h").read_text()
+            client = Path(directory, "test_ping_service_client.c").read_text()
+
+            # Events go to a table registered on a client, never to global functions.
+            self.assertIn("struct test_ping_client_events {", header)
+            self.assertIn("void (*pong)(gracht_client_t* client, void* context, const int value);", header)
+            self.assertIn("int test_ping_client_register(gracht_client_t* client, "
+                          "const struct test_ping_client_events* events);", header)
+            self.assertIn("void test_ping_client_unregister(gracht_client_t* client);", header)
+            self.assertNotIn("_invocation", header + client)
+            self.assertNotIn("test_ping_client_protocol", header)
+            self.assertIn("static gracht_protocol_t test_ping_client_protocol", client)
+            self.assertIn("__table->pong(__client, __context, value);", client)
 
 
 if __name__ == "__main__":

@@ -41,18 +41,6 @@
 
 extern int init_client_with_socket_link(gracht_client_t** clientOut);
 
-void test_utils_event_myevent_invocation(gracht_client_t* client, const int n)
-{
-    (void)client;
-    (void)n;
-}
-
-void test_utils_event_transfer_status_invocation(gracht_client_t* client, const struct test_transfer_status* transfer_status)
-{
-    (void)client;
-    (void)transfer_status;
-}
-
 static uint8_t stream_test_byte(unsigned int index)
 {
     return (uint8_t)((index * 29U + 7U) & 0xFFU);

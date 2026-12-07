@@ -55,3 +55,8 @@ void gracht_client_configuration_set_stream_buffer_size(gracht_client_configurat
     config->stream_buffer_size = bufferSize;
     config->stream_buffer_count = bufferCount;
 }
+
+void gracht_client_configuration_set_context(gracht_client_configuration_t* config, void* context)
+{
+    config->context = context;
+}

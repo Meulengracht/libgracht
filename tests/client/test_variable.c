@@ -29,18 +29,6 @@
 
 extern int init_client_with_socket_link(gracht_client_t** clientOut);
 
-void test_utils_event_myevent_invocation(gracht_client_t* client, const int n)
-{
-    (void)client;
-    (void)n;
-}
-
-void test_utils_event_transfer_status_invocation(gracht_client_t* client, const struct test_transfer_status* transfer_status)
-{
-    (void)client;
-    (void)transfer_status;
-}
-
 static const char* transaction_serial = "my_test_transaction";
 static uint8_t     transaction_data[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
 
@@ -58,9 +46,6 @@ int main(void)
     if (code) {
         return code;
     }
-
-    // register protocols
-    gracht_client_register_protocol(client, &test_utils_client_protocol);
 
     // run test
     for (code = 0; code < 12; code++) {

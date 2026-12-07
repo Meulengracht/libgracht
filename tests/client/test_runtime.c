@@ -105,7 +105,7 @@ static int Receive(struct gracht_link* link, gracht_buffer_t* buffer, unsigned i
     return 0;
 }
 
-static gracht_client_t* Create(struct TestLink* link)
+static gracht_client_t* Create(struct TestLink* link, void* context)
 {
     gracht_client_configuration_t config;
     gracht_client_t* client = NULL;
@@ -118,6 +118,7 @@ static gracht_client_t* Create(struct TestLink* link)
     gracht_client_configuration_set_max_msg_size(&config, POOL_SIZE);
     /* The runtime allocates backing storage when only its size is supplied. */
     gracht_client_configuration_set_recv_buffer(&config, NULL, 2 * POOL_SIZE);
+    gracht_client_configuration_set_context(&config, context);
     assert(gracht_client_create(&config, &client) == 0);
     return client;
 }
@@ -217,18 +218,25 @@ static void QueueNextAnswer(struct TestLink* link)
     AnswerCount--;
 }
 
+/* Stands in for the event table of a generated protocol. */
+static const int EventTable;
+
+/* Each client counts its events in the context it was created with. */
 static unsigned int EventCalls;
-static void Event(gracht_client_t* client, gracht_buffer_t* buffer)
+static unsigned int OtherEventCalls;
+
+static void Event(gracht_client_t* client, gracht_buffer_t* buffer, const void* events, void* context)
 {
     (void)client;
+    assert(events == &EventTable);
     assert(__gracht_read_u32(buffer->data + buffer->index) == 99);
-    ++EventCalls;
+    ++*(unsigned int*)context;
 }
 
 int main(int argc, char** argv)
 {
     struct TestLink link;
-    gracht_client_t* client = Create(&link);
+    gracht_client_t* client = Create(&link, &EventCalls);
     struct gracht_message_context context = Request(client);
     assert(argc == 2);
 
@@ -461,12 +469,30 @@ int main(int argc, char** argv)
         }
         Pending(client, &context);
     } else if (!strcmp(argv[1], "event")) {
+        /* Two clients register the same protocol. Each event reaches the event
+         * table with the context of the client it arrived on. After an
+         * unregister the client drops the event and frees its receive buffer. */
         gracht_protocol_function_t function = {ACTION, (void*)Event};
         gracht_protocol_t protocol = {.id = SERVICE, .name = "runtime-test", .num_functions = 1, .functions = &function};
-        assert(gracht_client_register_protocol(client, &protocol) == 0);
+        struct TestLink otherLink;
+        gracht_client_t* other = Create(&otherLink, &OtherEventCalls);
+        assert(gracht_client_register_protocol(client, &protocol, &EventTable) == 0);
+        assert(gracht_client_register_protocol(other, &protocol, &EventTable) == 0);
         Queue(&link, 0, SERVICE, ACTION, MESSAGE_FLAG_EVENT, 99);
         assert(gracht_client_wait_message(client, NULL, 0) == 0);
+        Queue(&otherLink, 0, SERVICE, ACTION, MESSAGE_FLAG_EVENT, 99);
+        assert(gracht_client_wait_message(other, NULL, 0) == 0);
+        Queue(&otherLink, 0, SERVICE, ACTION, MESSAGE_FLAG_EVENT, 99);
+        assert(gracht_client_wait_message(other, NULL, 0) == 0);
+        assert(EventCalls == 1 && OtherEventCalls == 2);
+        gracht_client_unregister_protocol(client, &protocol);
+        for (int i = 0; i < 16; ++i) {
+            Queue(&link, 0, SERVICE, ACTION, MESSAGE_FLAG_EVENT, 99);
+            errno = 0;
+            assert(gracht_client_wait_message(client, NULL, 0) == -1 && errno == ENOTSUP);
+        }
         assert(EventCalls == 1);
+        gracht_client_shutdown(other);
         Pending(client, &context);
     } else {
         assert(!"unknown test scenario");

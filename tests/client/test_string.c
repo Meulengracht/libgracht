@@ -29,18 +29,6 @@
 
 extern int init_client_with_socket_link(gracht_client_t** clientOut);
 
-void test_utils_event_myevent_invocation(gracht_client_t* client, const int n)
-{
-    (void)client;
-    (void)n;
-}
-
-void test_utils_event_transfer_status_invocation(gracht_client_t* client, const struct test_transfer_status* transfer_status)
-{
-    (void)client;
-    (void)transfer_status;
-}
-
 static int __test_print(gracht_client_t* client, const char* string)
 {
     struct gracht_message_context context;
@@ -136,9 +124,6 @@ int main(int argc, char **argv)
         fprintf(stderr, "failed to create client: %s\n", strerror(status));
         return status;
     }
-
-    // register protocols
-    gracht_client_register_protocol(client, &test_utils_client_protocol);
 
     uint8_t oversized[GRACHT_DEFAULT_MESSAGE_SIZE + 1] = {0};
     status = test_utils_transfer_data(client, NULL, oversized, sizeof(oversized));

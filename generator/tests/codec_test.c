@@ -53,9 +53,13 @@ int gracht_client_status_finalize(gracht_client_t* client, gracht_buffer_t* buff
 
 #include "codec_helpers.h"
 
-void test_utils_event_myevent_invocation(gracht_client_t* client, const int value)
+static int event_context;
+static const struct test_utils_client_events no_handlers = {0};
+static const struct test_utils_client_events events;
+
+static void on_myevent(gracht_client_t* client, void* context, const int value)
 {
-    (void)client;
+    assert(context == &event_context);
     ++event_invocations;
     event_value = value;
     if (value == -1) {
@@ -63,10 +67,14 @@ void test_utils_event_myevent_invocation(gracht_client_t* client, const int valu
         gracht_buffer_t nested = {nested_wire, 0, sizeof(nested_wire), 0};
         serialize_int(&nested, 123);
         nested.index = 0;
-        __test_utils_myevent_internal(client, &nested);
+        __test_utils_myevent_internal(client, &nested, &events, context);
         assert(!nested.error);
     }
 }
+
+static const struct test_utils_client_events events = {
+    .myevent = on_myevent
+};
 
 void test_utils_transfer_many_invocation(struct gracht_message* message,
                                          const struct test_transaction* transactions,
@@ -252,17 +260,26 @@ int main(void)
         gracht_buffer_t buffer = begin_message();
         serialize_int(&buffer, endpoint + 100);
         finish_message(buffer);
-        __test_utils_myevent_internal(NULL, &response);
+        __test_utils_myevent_internal(NULL, &response, &events, &event_context);
         assert(event_value == endpoint + 100);
     }
     assert(event_invocations == 2);
     response.index = response.limit;
-    __test_utils_myevent_internal(NULL, &response);
+    __test_utils_myevent_internal(NULL, &response, &events, &event_context);
     assert(response.error && event_invocations == 2);
     gracht_buffer_t buffer = begin_message();
     serialize_int(&buffer, -1);
     finish_message(buffer);
-    __test_utils_myevent_internal(NULL, &response);
+    __test_utils_myevent_internal(NULL, &response, &events, &event_context);
     assert(!response.error && event_invocations == 4);
+
+    // An event without a handler is dropped before it is decoded.
+    buffer = begin_message();
+    serialize_int(&buffer, 7);
+    finish_message(buffer);
+    __test_utils_myevent_internal(NULL, &response, &no_handlers, &event_context);
+    assert(response.index == GRACHT_MESSAGE_HEADER_SIZE && event_invocations == 4);
+    __test_utils_myevent_internal(NULL, &response, NULL, &event_context);
+    assert(response.index == GRACHT_MESSAGE_HEADER_SIZE && event_invocations == 4);
     return 0;
 }

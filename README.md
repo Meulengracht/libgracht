@@ -138,6 +138,32 @@ arguments:
 --lang-c              Generate c-language headers and implementation files
 ```
 
+## Receiving events on a client
+The generated client header of a protocol with events declares an event table, `struct namespace_svcname_client_events`,
+with one handler per event. Fill in the handlers you need and register the table on a client. An event without a
+handler is dropped. Each handler gets the client the event arrived on and the context the client was created with,
+so each client can carry its own state:
+
+```c
+static void OnMyEvent(gracht_client_t* client, void* context, const int n)
+{
+    struct MyState* state = context;
+    state->events++;
+}
+
+static const struct test_utils_client_events g_events = {
+    .myevent = OnMyEvent
+};
+
+gracht_client_configuration_set_context(&config, &state);
+gracht_client_create(&config, &client);
+test_utils_client_register(client, &g_events);
+```
+
+The table must stay valid while it is registered. `namespace_svcname_client_unregister` removes it again. Events
+are only delivered while a thread receives on the client, with `gracht_client_wait_message` or a synchronous await.
+The owner of the client is responsible for that.
+
 ## Examples
 
 Examples for libgracht are located under tests/ directory and show minimal implementations for using the client and server in combination with the socket link.

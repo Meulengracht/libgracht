@@ -31,17 +31,17 @@ extern int init_client_with_socket_link(gracht_client_t** clientOut);
 
 static volatile int g_eventsReceived = 0;
 
-void test_utils_event_myevent_invocation(gracht_client_t* client, const int n)
+static void OnMyEvent(gracht_client_t* client, void* context, const int n)
 {
+    (void)client;
+    (void)context;
     printf("myevent: %i\n", n);
     g_eventsReceived++;
 }
 
-void test_utils_event_transfer_status_invocation(gracht_client_t* client, const struct test_transfer_status* transfer_status)
-{
-    (void)client;
-    (void)transfer_status;
-}
+static const struct test_utils_client_events g_events = {
+    .myevent = OnMyEvent
+};
 
 int main(void)
 {
@@ -54,8 +54,12 @@ int main(void)
         return code;
     }
 
-    // register protocols
-    gracht_client_register_protocol(client, &test_utils_client_protocol);
+    // register the event table
+    if (test_utils_client_register(client, &g_events)) {
+        printf("gracht_client: failed to register the event table %i\n", errno);
+        gracht_client_shutdown(client);
+        return -1;
+    }
 
     // run test
     code = 50;

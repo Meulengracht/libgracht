@@ -83,9 +83,11 @@ __CheckBuffer(gracht_buffer_t* buffer, uint32_t prefix, uint32_t frameSize)
 static int EventCalls;
 
 static void
-__Event(gracht_client_t* client, gracht_buffer_t* buffer)
+__Event(gracht_client_t* client, gracht_buffer_t* buffer, const void* events, void* context)
 {
     (void)client;
+    (void)events;
+    (void)context;
     __CheckBuffer(buffer, PREFIX_SIZE, FRAME_SIZE);
     ++EventCalls;
 }
@@ -159,7 +161,7 @@ __Run(uint32_t prefix, int suppliedStorage, int stream, int peek, int sized)
     assert(storage[sizeof(storage) - 1] == 0xa5);
 
     if (!stream && prefix == PREFIX_SIZE) {
-        assert(gracht_client_register_protocol(client, &protocol) == 0);
+        assert(gracht_client_register_protocol(client, &protocol, NULL) == 0);
         link.Type = MESSAGE_FLAG_EVENT;
         EventCalls = 0;
         for (i = 0; i < 4; ++i) {

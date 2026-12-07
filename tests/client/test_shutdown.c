@@ -29,18 +29,6 @@
 
 extern int init_client_with_socket_link(gracht_client_t** clientOut);
 
-void test_utils_event_myevent_invocation(gracht_client_t* client, const int n)
-{
-    (void)client;
-    (void)n;
-}
-
-void test_utils_event_transfer_status_invocation(gracht_client_t* client, const struct test_transfer_status* transfer_status)
-{
-    (void)client;
-    (void)transfer_status;
-}
-
 #ifdef _WIN32
 #include <windows.h>
 #elif defined(MOLLENOS)
@@ -60,9 +48,6 @@ int main(void)
     if (code) {
         return code;
     }
-
-    // register protocols
-    gracht_client_register_protocol(client, &test_utils_client_protocol);
 
     // run test
     test_utils_shutdown(client, &context);

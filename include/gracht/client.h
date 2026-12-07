@@ -50,6 +50,10 @@ typedef struct gracht_client_configuration {
     // <stream_buffer_count> configures how many concurrent stream/data-plane send buffers are kept.
     int                 stream_buffer_size;
     int                 stream_buffer_count;
+
+    // <context> is passed to every event handler of the client. It is set once, when the client is
+    //           created, and the client does not use it otherwise.
+    void*               context;
 } gracht_client_configuration_t;
 
 // Prototype declaration to hide implementation details.
@@ -68,6 +72,7 @@ GRACHTAPI void gracht_client_configuration_set_send_buffer(gracht_client_configu
 GRACHTAPI void gracht_client_configuration_set_recv_buffer(gracht_client_configuration_t* config, void* buffer, int size);
 GRACHTAPI void gracht_client_configuration_set_max_msg_size(gracht_client_configuration_t* config, int maxMessageSize);
 GRACHTAPI void gracht_client_configuration_set_stream_buffer_size(gracht_client_configuration_t* config, int bufferSize, int bufferCount);
+GRACHTAPI void gracht_client_configuration_set_context(gracht_client_configuration_t* config, void* context);
 
 /**
  * Creates a new instance of a gracht client based on the link configuration. An application
@@ -91,12 +96,16 @@ GRACHTAPI int gracht_client_connect(gracht_client_t* client);
 /**
  * Registers a new protocol with the client. Protocols are told apart by their 16 bit id. If
  * the client receives an event with an unsupported protocol it ignores the event. Only events that
- * match the protocol/function id pair is actually invoked.
+ * match the protocol/function id pair is actually invoked. Registering a protocol again replaces
+ * the earlier registration. Generated code wraps this call in <namespace>_<service>_client_register,
+ * which takes the event table with its proper type.
  * 
  * @param protocol The protocol instance to register.
+ * @param events   The event table of the protocol. Its events are delivered to the handlers in it,
+ *                 with the context of the client. The table must stay valid while it is registered.
  * @return int Returns 0 if the protocol was registered, or -1 with errno set to EINVAL on invalid parameters.
  */
-GRACHTAPI int gracht_client_register_protocol(gracht_client_t* client, gracht_protocol_t* protocol);
+GRACHTAPI int gracht_client_register_protocol(gracht_client_t* client, gracht_protocol_t* protocol, const void* events);
 
 /**
  * Unregisters a previously registered protocol. Any messages targetted for that protocol will be ignored after

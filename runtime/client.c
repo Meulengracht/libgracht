@@ -55,6 +55,14 @@ struct gracht_message_awaiter_entry {
     struct gracht_message_awaiter* awaiter;
 };
 
+// A protocol registered with the client, and the event table its events are
+// delivered to. The protocol is the first member, so protocol_hash and
+// protocol_cmp work on these entries.
+struct gracht_client_protocol {
+    gracht_protocol_t protocol;
+    const void*       events;
+};
+
 // descriptor | message | params
 struct gracht_message_descriptor {
     uint32_t        id;
@@ -83,7 +91,9 @@ typedef struct gracht_client {
     mtx_t                stream_pools_lock;
     struct gracht_stream_pool_registry stream_send_pools;
     struct gracht_stream_pool_registry stream_recv_pools;
+    void*                context;
     gr_hashtable_t       protocols;
+    mtx_t                protocols_lock;
     gr_hashtable_t       messages;
     mtx_t                messages_lock;
     gr_hashtable_t       awaiters;
@@ -157,10 +167,14 @@ static void __remove_message(
 
 static int protocol_uses_stream_pool(gracht_client_t* client, uint16_t protocolId)
 {
-    struct gracht_protocol* protocol;
+    struct gracht_client_protocol* entry;
+    int                            usesStreamPool;
 
-    protocol = gr_hashtable_get(&client->protocols, &(struct gracht_protocol){ .id = protocolId });
-    return protocol && (protocol->flags & GRACHT_PROTOCOL_FLAG_STREAM);
+    mtx_lock(&client->protocols_lock);
+    entry = gr_hashtable_get(&client->protocols, &(struct gracht_client_protocol){ .protocol.id = protocolId });
+    usesStreamPool = entry && (entry->protocol.flags & GRACHT_PROTOCOL_FLAG_STREAM);
+    mtx_unlock(&client->protocols_lock);
+    return usesStreamPool;
 }
 
 // allocated => list_header, message_id, output_buffer
@@ -252,20 +266,39 @@ int gracht_client_invoke_stream_sized(
     return gracht_client_invoke_internal(client, context, message, 1, responseBufferSize);
 }
 
+// Delivers an event to the event table its protocol was registered with.
 static int __invoke_action(gracht_client_t* client, struct gracht_buffer* message)
 {
-    gracht_protocol_function_t* function;
-    uint16_t protocol = GB_MSG_SID(message);
-    uint8_t  action   = GB_MSG_AID(message);
+    struct gracht_client_protocol* entry;
+    client_invoke_t                function = NULL;
+    const void*                    events = NULL;
+    uint16_t                       protocol = GB_MSG_SID(message);
+    uint8_t                        action   = GB_MSG_AID(message);
     GRTRACE(GRSTR("__invoke_action()"));
 
-    function = get_protocol_action(&client->protocols, protocol, action);
+    // Copy what the call needs and release the lock before the call, so the
+    // event handler can register and unregister protocols.
+    mtx_lock(&client->protocols_lock);
+    entry = gr_hashtable_get(&client->protocols, &(struct gracht_client_protocol){ .protocol.id = protocol });
+    if (entry) {
+        for (int i = 0; i < entry->protocol.num_functions; i++) {
+            if (entry->protocol.functions[i].id == action) {
+                function = (client_invoke_t)entry->protocol.functions[i].address;
+                events = entry->events;
+                break;
+            }
+        }
+    }
+    mtx_unlock(&client->protocols_lock);
+
     if (!function) {
+        GRERROR(GRSTR("[gracht] [client] event %u:%u is not registered"), protocol, action);
+        errno = ENOTSUP;
         return -1;
     }
 
     message->index += GRACHT_MESSAGE_HEADER_SIZE;
-    ((client_invoke_t)function->address)(client, message);
+    function(client, message, events, client->context);
     if (message->error) {
         errno = message->error;
         return -1;
@@ -1109,11 +1142,13 @@ int gracht_client_create(gracht_client_configuration_t* config, gracht_client_t*
     mtx_init(&client->messages_lock, mtx_plain);
     mtx_init(&client->awaiters_lock, mtx_plain);
     mtx_init(&client->stream_pools_lock, mtx_plain);
-    gr_hashtable_construct(&client->protocols, 0, sizeof(struct gracht_protocol), protocol_hash, protocol_cmp);
+    mtx_init(&client->protocols_lock, mtx_plain);
+    gr_hashtable_construct(&client->protocols, 0, sizeof(struct gracht_client_protocol), protocol_hash, protocol_cmp);
     gr_hashtable_construct(&client->messages, 0, sizeof(struct gracht_message_descriptor), message_hash, message_cmp);
     gr_hashtable_construct(&client->awaiters, 0, sizeof(struct gracht_message_awaiter_entry), awaiter_hash, awaiter_cmp);
 
     client->link = config->link;
+    client->context = config->context;
     client->iod = GRACHT_CONN_INVALID;
     client->current_awaiter_id = 1;
     client->current_message_id = 1;
@@ -1181,8 +1216,8 @@ int gracht_client_create(gracht_client_configuration_t* config, gracht_client_t*
             config->stream_buffer_size : client->max_message_size);
     client->stream_buffer_count = (size_t)(config->stream_buffer_count > 0 ? config->stream_buffer_count : 8);
 
-    // register the control protocol
-    gracht_client_register_protocol(client, &gracht_control_client_protocol);
+    // register the control protocol, its error event is handled by the runtime
+    gracht_client_register_protocol(client, &gracht_control_client_protocol, NULL);
     *clientOut = client;
     goto exit;
     
@@ -1244,6 +1279,7 @@ void gracht_client_shutdown(gracht_client_t* client)
     mtx_destroy(&client->send_buffer_lock);
     mtx_destroy(&client->messages_lock);
     mtx_destroy(&client->awaiters_lock);
+    mtx_destroy(&client->protocols_lock);
     free(client);
 }
 
@@ -1256,14 +1292,19 @@ gracht_conn_t gracht_client_iod(gracht_client_t* client)
     return client->iod;
 }
 
-int gracht_client_register_protocol(gracht_client_t* client, gracht_protocol_t* protocol)
+int gracht_client_register_protocol(gracht_client_t* client, gracht_protocol_t* protocol, const void* events)
 {
     if (!client || !protocol) {
         errno = EINVAL;
         return -1;
     }
-    
-    gr_hashtable_set(&client->protocols, protocol);
+
+    mtx_lock(&client->protocols_lock);
+    gr_hashtable_set(&client->protocols, &(struct gracht_client_protocol) {
+        .protocol = *protocol,
+        .events = events
+    });
+    mtx_unlock(&client->protocols_lock);
     return 0;
 }
 
@@ -1273,8 +1314,10 @@ void gracht_client_unregister_protocol(gracht_client_t* client, gracht_protocol_
         errno = EINVAL;
         return;
     }
-    
-    gr_hashtable_remove(&client->protocols, protocol);
+
+    mtx_lock(&client->protocols_lock);
+    gr_hashtable_remove(&client->protocols, &(struct gracht_client_protocol){ .protocol.id = protocol->id });
+    mtx_unlock(&client->protocols_lock);
 }
 
 static void mark_awaiters(gracht_client_t* client, uint32_t awaiterID)

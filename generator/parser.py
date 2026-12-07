@@ -215,6 +215,10 @@ class ParseContext:
         self.service_options[key] = value
 
     def create_function(self, function_id, name, request_params, response_params):
+        # Generated clients have <namespace>_<service>_client_register and
+        # _client_unregister. A function with one of these names would clash.
+        if name in ("client_register", "client_unregister"):
+            error(f"the function name {name} is reserved")
         self.funcs.append(FunctionObject(name, function_id, request_params, response_params))
         return
 
