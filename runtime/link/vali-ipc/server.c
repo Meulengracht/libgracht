@@ -149,6 +149,7 @@ static int vali_link_recv(struct gracht_link_vali* link, struct gracht_message* 
         &context->payload[0],
         context->index,
         ipFlags,
+        NULL,
         &credentials
     );
     if (bytesRead < 0) {

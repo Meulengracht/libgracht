@@ -36,39 +36,45 @@
 #if defined(HAVE_C11_THREADS) || defined(__VALI__)
 #include <threads.h>
 #elif defined(HAVE_PTHREAD)
+#include <errno.h>
 #include <pthread.h>
 
 typedef pthread_mutex_t mtx_t;
 typedef pthread_cond_t cnd_t;
 typedef pthread_t thrd_t;
 
-#define thrd_success 0
+#define thrd_success  0
+#define thrd_timedout ETIMEDOUT
 
 #define mtx_plain NULL
 
 #define mtx_init    pthread_mutex_init
 #define mtx_destroy pthread_mutex_destroy
 #define mtx_trylock pthread_mutex_trylock
-#define mtx_lock    pthread_mutex_lock
-#define mtx_unlock  pthread_mutex_unlock
+#define mtx_lock      pthread_mutex_lock
+#define mtx_timedlock pthread_mutex_timedlock
+#define mtx_unlock    pthread_mutex_unlock
 
 #define cnd_init(cnd) pthread_cond_init(cnd, NULL)
 #define cnd_destroy   pthread_cond_destroy
 #define cnd_wait      pthread_cond_wait
+#define cnd_timedwait pthread_cond_timedwait
 #define cnd_signal    pthread_cond_signal
 
 #define thrd_join(thr, ret)          pthread_join(thr, (void**)ret)
 #define thrd_create(thrp, func, arg) pthread_create(thrp, NULL, func, arg)
 
 #elif defined(_WIN32)
+#include <time.h>
 #include <windows.h>
 
 typedef CRITICAL_SECTION mtx_t;
 typedef CONDITION_VARIABLE cnd_t;
 typedef HANDLE thrd_t;
 
-#define thrd_success 0
-#define thrd_error   -1
+#define thrd_success  0
+#define thrd_error    -1
+#define thrd_timedout -2
 
 #define mtx_plain NULL
 #define mtx_recursive NULL
@@ -87,6 +93,28 @@ static inline int mtx_trylock(mtx_t* mtx) {
 
 static inline int mtx_lock(mtx_t* mtx) {
     EnterCriticalSection(mtx);
+    return thrd_success;
+}
+
+// Returns the milliseconds from now until the TIME_UTC deadline, 0 when it has passed.
+static inline DWORD __remaining_ms(const struct timespec* deadline) {
+    struct timespec now;
+    long long       remainingNs;
+
+    timespec_get(&now, TIME_UTC);
+    remainingNs = (long long)(deadline->tv_sec - now.tv_sec) * 1000000000LL +
+                  (deadline->tv_nsec - now.tv_nsec);
+    return remainingNs > 0 ? (DWORD)((remainingNs + 999999) / 1000000) : 0;
+}
+
+// Critical sections have no timed wait, so try again every millisecond.
+static inline int mtx_timedlock(mtx_t* mtx, const struct timespec* deadline) {
+    while (!TryEnterCriticalSection(mtx)) {
+        if (__remaining_ms(deadline) == 0) {
+            return thrd_timedout;
+        }
+        Sleep(1);
+    }
     return thrd_success;
 }
 
@@ -113,6 +141,14 @@ static inline int cnd_wait(cnd_t* cnd, mtx_t* mtx)
 {
     BOOL status = SleepConditionVariableCS(cnd, mtx, INFINITE);
     return status == TRUE ? thrd_success : thrd_error;
+}
+
+static inline int cnd_timedwait(cnd_t* cnd, mtx_t* mtx, const struct timespec* deadline)
+{
+    if (SleepConditionVariableCS(cnd, mtx, __remaining_ms(deadline)) == TRUE) {
+        return thrd_success;
+    }
+    return GetLastError() == ERROR_TIMEOUT ? thrd_timedout : thrd_error;
 }
 
 static inline int thrd_create(thrd_t* thrp, int (*start)(void*), void* arg) {

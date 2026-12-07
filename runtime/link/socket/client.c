@@ -24,10 +24,48 @@
 #include <errno.h>
 #include "gracht/link/socket.h"
 #include "logging.h"
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "socket_os.h"
+
+// Waits until the socket has data, when the caller blocks with a deadline. The
+// recv calls that follow then find the data. Returns -1 with errno ETIMEDOUT
+// when the deadline passes first.
+static int socket_link_wait_deadline(struct gracht_link_socket* link, unsigned int flags,
+    const struct timespec* deadline)
+{
+    struct timespec now;
+    long long       remainingNs;
+    long long       remainingMs;
+    int             status;
+
+    if (deadline == NULL || !(flags & GRACHT_MESSAGE_BLOCK)) {
+        return 0;
+    }
+
+    if (timespec_get(&now, TIME_UTC) != TIME_UTC) {
+        errno = EIO;
+        return -1;
+    }
+
+    // Round up, so the wait never ends before the deadline.
+    remainingNs = (long long)(deadline->tv_sec - now.tv_sec) * 1000000000LL +
+                  (deadline->tv_nsec - now.tv_nsec);
+    remainingMs = remainingNs > 0 ? (remainingNs + 999999) / 1000000 : 0;
+    if (remainingMs > INT_MAX) {
+        remainingMs = INT_MAX;
+    }
+
+    status = socket_wait_readable(link->base.connection, (int)remainingMs);
+    if (status == 0) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    return status < 0 ? -1 : 0;
+}
 
 static int socket_link_send_stream(struct gracht_link_socket* link,
     struct gracht_buffer* message)
@@ -222,10 +260,14 @@ static gracht_conn_t socket_link_connect(struct gracht_link_socket* link)
 }
 
 static int socket_link_recv(struct gracht_link_socket* link,
-    struct gracht_buffer* message, unsigned int flags)
+    struct gracht_buffer* message, unsigned int flags, const struct timespec* deadline)
 {
     unsigned int convertedFlags = MSG_WAITALL;
     int          status         = -1;
+
+    if (socket_link_wait_deadline(link, flags, deadline)) {
+        return -1;
+    }
 
 #ifdef _WIN32
         __set_nonblocking_if_needed(link->base.connection, flags);
@@ -271,10 +313,14 @@ static int socket_link_send(struct gracht_link_socket* link,
 }
 
 static int socket_link_peek(struct gracht_link_socket* link,
-    uint32_t* messageLengthOut, uint16_t* serviceIdOut, unsigned int flags)
+    uint32_t* messageLengthOut, uint16_t* serviceIdOut, unsigned int flags, const struct timespec* deadline)
 {
     if (link->base.type != gracht_link_stream_based && link->base.type != gracht_link_packet_based) {
         errno = ENOTSUP;
+        return -1;
+    }
+
+    if (socket_link_wait_deadline(link, flags, deadline)) {
         return -1;
     }
     return socket_link_peek_header(link, messageLengthOut, serviceIdOut, flags);

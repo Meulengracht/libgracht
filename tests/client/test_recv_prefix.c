@@ -31,12 +31,14 @@ __Send(struct gracht_link* link, gracht_buffer_t* buffer, void* context)
 }
 
 static int
-__Receive(struct gracht_link* link, gracht_buffer_t* buffer, unsigned int flags)
+__Receive(struct gracht_link* link, gracht_buffer_t* buffer, unsigned int flags,
+          const struct timespec* deadline)
 {
     struct TestLink* test = (struct TestLink*)link;
     uint32_t prefix = link->ops.client.msg_header_size;
     char* frame = buffer->data + prefix;
     (void)flags;
+    (void)deadline;
 
     assert(buffer->index == test->FrameSize + prefix);
     memset(buffer->data, 0x5a, prefix);
@@ -53,9 +55,11 @@ __Receive(struct gracht_link* link, gracht_buffer_t* buffer, unsigned int flags)
 }
 
 static int
-__Peek(struct gracht_link* link, uint32_t* size, uint16_t* service, unsigned int flags)
+__Peek(struct gracht_link* link, uint32_t* size, uint16_t* service, unsigned int flags,
+       const struct timespec* deadline)
 {
     (void)flags;
+    (void)deadline;
     *size = ((struct TestLink*)link)->FrameSize;
     *service = SERVICE;
     return 0;

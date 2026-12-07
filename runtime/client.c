@@ -33,6 +33,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include <stdlib.h>
+#include <time.h>
 
 // Memory requirements of the client
 // On sending:
@@ -352,83 +353,73 @@ static void* __acquire_stream_recv_buffer(gracht_client_t* client, uint32_t mess
     return data;
 }
 
-// Receives and handles one message. receiveFailed is set to 1 when the call failed
-// before the link delivered a message (no lock, no buffer, or a failed peek or receive),
-// and to 0 otherwise. A message that was received but then dropped (bad header, late or
-// duplicate response, failing event) leaves it at 0. The synchronous await uses this to
-// tell a dead link from a dropped message.
-static int __wait_message(
-        gracht_client_t*               client,
-        struct gracht_message_context* context,
-        unsigned int                   flags,
-        int*                           receiveFailed)
+// Takes wait_lock, which lets one thread at a time read from the link. Without
+// GRACHT_MESSAGE_BLOCK the call fails with EBUSY when another thread holds it.
+// With GRACHT_MESSAGE_BLOCK the call waits for it, until the deadline when one
+// is given, and fails with ETIMEDOUT when the deadline passes.
+static int __lock_link(
+        gracht_client_t*       client,
+        unsigned int           flags,
+        const struct timespec* deadline)
 {
-    struct gracht_buffer buffer = { 0 };
-    uint32_t             messageId = 0;
-    uint8_t              messageFlags;
-    int                  streamBuffer = 0;
-    uint32_t             expectedStreamSize = 0;
-    int                  status;
-    GRTRACE(GRSTR("gracht_client_wait_message()"));
+    int status;
 
-    *receiveFailed = 0;
-    
-    if (!client) {
-        errno = EINVAL;
+    if (mtx_trylock(&client->wait_lock) == thrd_success) {
+        return 0;
+    }
+
+    if (!(flags & GRACHT_MESSAGE_BLOCK)) {
+        errno = EBUSY;
         return -1;
     }
 
-    // We must acquire hold of the client mutex as the mutex must be thread-safe in case
-    // of multiple calling threads. Only one thread can listen for client events at a time, and that
-    // means all other threads must queue up and wait for the thread that listens currently.
-listenForMessage:
-    // check message status
-    if (context) {
-        struct gracht_message_descriptor* descriptor;
-
-        mtx_lock(&client->messages_lock);
-        descriptor = gr_hashtable_get(
-                &client->messages,
-                &(struct gracht_message_descriptor) {
-                        .id = context->message_id
-                }
-        );
-        if (!descriptor) {
-            mtx_unlock(&client->messages_lock);
-            errno = ENOENT;
-            return -1;
-        }
-        streamBuffer = descriptor->stream_buffer;
-        expectedStreamSize = descriptor->response_buffer_size;
-        if (descriptor->status != GRACHT_MESSAGE_INPROGRESS) {
-            mtx_unlock(&client->messages_lock);
-            return 0;
-        }
-        mtx_unlock(&client->messages_lock);
+    if (deadline) {
+        status = mtx_timedlock(&client->wait_lock, deadline);
+    } else {
+        status = mtx_lock(&client->wait_lock);
     }
 
-    if (mtx_trylock(&client->wait_lock) != thrd_success) {
-        if (!(flags & GRACHT_MESSAGE_BLOCK)) {
-            errno = EBUSY;
-            return -1;
-        }
-
-        if (mtx_lock(&client->wait_lock) != thrd_success) {
-            *receiveFailed = 1;
-            return -1;
-        }
+    if (status == thrd_timedout) {
+        errno = ETIMEDOUT;
     }
+    return status == thrd_success ? 0 : -1;
+}
 
-    // initialize buffer, after this point NO returning, only jump to listenOrExit
+// Reads one message from the link and handles it. The caller holds wait_lock,
+// which is released as soon as the message has been read. streamBuffer and
+// expectedStreamSize describe the response the caller waits for, if any.
+// messageIdOut receives the id of a handled response, or 0 for anything else.
+// receiveFailed is set to 1 when the call failed before the link delivered a
+// message (no buffer, or a failed peek or receive), and to 0 otherwise. A message
+// that was received but then dropped (bad header, late or duplicate response,
+// failing event) leaves it at 0. The synchronous await uses this to tell a dead
+// link from a dropped message.
+static int __receive_message(
+        gracht_client_t*       client,
+        int                    streamBuffer,
+        uint32_t               expectedStreamSize,
+        unsigned int           flags,
+        const struct timespec* deadline,
+        uint32_t*              messageIdOut,
+        int*                   receiveFailed)
+{
+    struct gracht_buffer buffer = { 0 };
+    uint8_t              messageFlags;
+    int                  status;
+
+    *messageIdOut = 0;
+    *receiveFailed = 0;
+
+    // initialize buffer, after this point NO returning, only jump to exit
     if (client->link->ops.client.peek) {
         uint32_t incomingLength;
         uint16_t protocolId;
 
-        status = client->link->ops.client.peek(client->link, &incomingLength, &protocolId, flags);
+        status = client->link->ops.client.peek(client->link, &incomingLength, &protocolId, flags, deadline);
         if (status) {
             mtx_unlock(&client->wait_lock);
             *receiveFailed = 1;
-            goto listenOrExit;
+            goto exit;
         }
 
         if (!streamBuffer) {
@@ -442,7 +433,7 @@ listenForMessage:
                 errno = EMSGSIZE;
                 status = -1;
                 *receiveFailed = 1;
-                goto listenOrExit;
+                goto exit;
             }
             buffer.data = gracht_buffer_pool_acquire(client->recv_pool);
             buffer.index = client->recv_message_size;
@@ -464,15 +455,15 @@ listenForMessage:
         }
         status = -1;
         *receiveFailed = 1;
-        goto listenOrExit;
+        goto exit;
     }
 
-    status = client->link->ops.client.recv(client->link, &buffer, flags);
+    status = client->link->ops.client.recv(client->link, &buffer, flags, deadline);
     mtx_unlock(&client->wait_lock);
     if (status) {
         // In case of any recieving errors we must exit immediately
         *receiveFailed = 1;
-        goto listenOrExit;
+        goto exit;
     }
 
     buffer.error = 0;
@@ -480,13 +471,10 @@ listenForMessage:
         GB_MSG_LEN(&buffer) != buffer.limit - buffer.index) {
         errno = EPROTO;
         status = -1;
-        goto listenOrExit;
+        goto exit;
     }
     messageFlags = GB_MSG_FLG(&buffer);
 
-    // If the message is not an event, then do not invoke any actions. In any case if a context is provided
-    // we expect the caller wanting to listen for that specific message. That means any incoming event and/or
-    // response we recieve should be for that, or we should keep waiting.
     GRTRACE(GRSTR("[gracht] [client] message received %u - %u:%u"),
             messageFlags, GB_MSG_SID(&buffer), GB_MSG_AID(&buffer));
     if (MESSAGE_FLAG_TYPE(messageFlags) == MESSAGE_FLAG_EVENT) {
@@ -496,18 +484,17 @@ listenForMessage:
         if (status) {
             // Rejected/late responses never transfer ownership to a descriptor.
             // Release this buffer before returning to the application's pump.
-            goto listenOrExit;
+            goto exit;
         }
 
-        // set message id handled
-        messageId = GB_MSG_ID(&buffer);
+        *messageIdOut = GB_MSG_ID(&buffer);
 
         // zero the buffer pointer, so it does not get freed, freeing is now handled by
         // the awaiter
         buffer.data = NULL;
     }
 
-listenOrExit:
+exit:
     if (buffer.data) {
         if (streamBuffer) {
             mtx_lock(&client->stream_pools_lock);
@@ -517,16 +504,81 @@ listenOrExit:
             gracht_buffer_pool_release(client->recv_pool, buffer.data);
         }
     }
-
-    if (context) {
-        // In case a context was provided the meaning is that we should wait
-        // for a specific message. Make sure that the message we've handled were
-        // the one that was requested.
-        if (messageId != 0 && context->message_id != messageId) {
-            goto listenForMessage;
-        }
-    }
     return status;
+}
+
+// Receives and handles messages. Without a context it handles one message. With a
+// context it keeps reading until the response for that context has been handled,
+// an event was handled, or the receive fails. receiveFailed is described at
+// __receive_message.
+static int __wait_message(
+        gracht_client_t*               client,
+        struct gracht_message_context* context,
+        unsigned int                   flags,
+        const struct timespec*         deadline,
+        int*                           receiveFailed)
+{
+    int      streamBuffer = 0;
+    uint32_t expectedStreamSize = 0;
+    uint32_t messageId;
+    int      status;
+    GRTRACE(GRSTR("gracht_client_wait_message()"));
+
+    *receiveFailed = 0;
+
+    if (!client) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    for (;;) {
+        // Only one thread can read from the link at a time. The others queue up
+        // here and wait for the thread that reads right now.
+        if (__lock_link(client, flags, deadline)) {
+            // EBUSY only means that another thread reads the link right now.
+            *receiveFailed = errno != EBUSY;
+            return -1;
+        }
+
+        // Check the status while holding wait_lock. The thread that read the link
+        // before us may already have handled the response we wait for, and the
+        // link would then have nothing more for us.
+        if (context) {
+            struct gracht_message_descriptor* descriptor;
+
+            mtx_lock(&client->messages_lock);
+            descriptor = gr_hashtable_get(
+                    &client->messages,
+                    &(struct gracht_message_descriptor) {
+                            .id = context->message_id
+                    }
+            );
+            if (!descriptor) {
+                mtx_unlock(&client->messages_lock);
+                mtx_unlock(&client->wait_lock);
+                errno = ENOENT;
+                return -1;
+            }
+            streamBuffer = descriptor->stream_buffer;
+            expectedStreamSize = descriptor->response_buffer_size;
+            if (descriptor->status != GRACHT_MESSAGE_INPROGRESS) {
+                mtx_unlock(&client->messages_lock);
+                mtx_unlock(&client->wait_lock);
+                return 0;
+            }
+            mtx_unlock(&client->messages_lock);
+        }
+
+        status = __receive_message(client, streamBuffer, expectedStreamSize, flags, deadline,
+                                   &messageId, receiveFailed);
+
+        // With a context the caller waits for one response. Keep reading when
+        // the response that was handled belongs to another request.
+        if (context && messageId != 0 && messageId != context->message_id) {
+            continue;
+        }
+        return status;
+    }
 }
 
 int gracht_client_wait_message(
@@ -535,7 +587,7 @@ int gracht_client_wait_message(
         unsigned int                   flags)
 {
     int receiveFailed;
-    return __wait_message(client, context, flags, &receiveFailed);
+    return __wait_message(client, context, flags, NULL, &receiveFailed);
 }
 
 static struct gracht_message_awaiter* __awaiter_new(
@@ -598,26 +650,27 @@ static int __is_awaiter_pending(
 // The synchronous wait: the caller pumps the link itself until the awaiter is done,
 // which follows the same GRACHT_AWAIT_ALL/ANY rule as the async wait. Returns 0 when
 // the wait is done, and -1 with the errno of the link when the link could not deliver
-// a message. Trying again would then spin on the same failure, or block for ever on a
-// link that is gone. The messages stay pending, so the caller can await them again,
-// read their status or abandon them.
+// a message, or ETIMEDOUT when the deadline passed. Trying again would then spin on
+// the same failure, or block for ever on a link that is gone. The messages stay
+// pending, so the caller can await them again, read their status or abandon them.
 static inline int __await_loop(
         gracht_client_t*                client,
         struct gracht_message_context** contexts,
-        struct gracht_message_awaiter*  awaiter)
+        struct gracht_message_awaiter*  awaiter,
+        const struct timespec*          deadline)
 {
-    int receiveFailed;
-    int status;
+    uint32_t messageId;
+    int      receiveFailed;
+    int      status;
 
-    while (__is_awaiter_pending(awaiter, awaiter->flags)) {
-        status = __wait_message(client, NULL, GRACHT_MESSAGE_BLOCK, &receiveFailed);
-        if (status && receiveFailed) {
+    for (;;) {
+        if (__lock_link(client, GRACHT_MESSAGE_BLOCK, deadline)) {
             return -1;
         }
 
-        // A message that was received but dropped (a late or duplicate response, a
-        // response with the wrong schema, a failing event) does not end the wait.
-        // Count the awaited messages that are done.
+        // Count the awaited messages that are done while holding wait_lock. The
+        // thread that read the link before us may have handled our responses, and
+        // the link would then have nothing more for us.
         mtx_lock(&client->messages_lock);
         awaiter->current_count = 0;
         for (int i = 0; i < awaiter->count; i++) {
@@ -632,8 +685,45 @@ static inline int __await_loop(
             }
         }
         mtx_unlock(&client->messages_lock);
+
+        if (!__is_awaiter_pending(awaiter, awaiter->flags)) {
+            mtx_unlock(&client->wait_lock);
+            return 0;
+        }
+
+        // A message that was received but dropped (a late or duplicate response, a
+        // response with the wrong schema, a failing event) does not end the wait.
+        status = __receive_message(client, 0, 0, GRACHT_MESSAGE_BLOCK, deadline, &messageId, &receiveFailed);
+        if (status && receiveFailed) {
+            return -1;
+        }
     }
-    return 0;
+}
+
+// The async wait: another thread pumps the link and signals the awaiter. Returns 0
+// when the wait is done, and -1 with errno ETIMEDOUT when the deadline passed.
+static int __await_signal(
+        struct gracht_message_awaiter* awaiter,
+        const struct timespec*         deadline)
+{
+    int status = 0;
+
+    mtx_lock(&awaiter->mutex);
+    // A response may arrive after registration but before this lock is acquired.
+    while (__is_awaiter_pending(awaiter, awaiter->flags)) {
+        if (!deadline) {
+            cnd_wait(&awaiter->event, &awaiter->mutex);
+        } else if (cnd_timedwait(&awaiter->event, &awaiter->mutex, deadline) == thrd_timedout) {
+            // A response may have arrived together with the timeout.
+            if (__is_awaiter_pending(awaiter, awaiter->flags)) {
+                errno = ETIMEDOUT;
+                status = -1;
+            }
+            break;
+        }
+    }
+    mtx_unlock(&awaiter->mutex);
+    return status;
 }
 
 // A descriptor holds the id of the awaiter that waits on it, and gracht_client_abandon
@@ -661,11 +751,14 @@ static void __await_unlink(
     mtx_unlock(&client->messages_lock);
 }
 
-int gracht_client_await_multiple(
+// Waits for the messages as described at gracht_client_await_multiple. A NULL
+// deadline waits without a time limit.
+static int __await_multiple(
         gracht_client_t*                client,
         struct gracht_message_context** contexts,
         int                             contextCount,
-        unsigned int                    flags)
+        unsigned int                    flags,
+        const struct timespec*          deadline)
 {
     struct gracht_message_awaiter* awaiter;
     int                            i;
@@ -724,21 +817,14 @@ int gracht_client_await_multiple(
     }
     
     // in async bail mode we expect another thread to do the event pumping,
-    // and thus we should just use the awaiter
+    // and thus we should just use the awaiter. Otherwise we are a single threaded
+    // application (maybe) and we should also handle the pumping of messages.
     if (flags & GRACHT_AWAIT_ASYNC) {
-        mtx_lock(&awaiter->mutex);
-        // A response may arrive after registration but before this lock is
-        // acquired.
-        while (__is_awaiter_pending(awaiter, flags)) {
-            cnd_wait(&awaiter->event, &awaiter->mutex);
-        }
-        mtx_unlock(&awaiter->mutex);
+        status = __await_signal(awaiter, deadline);
     } else {
-        // otherwise we are a single threaded application (maybe) and we should also
-        // handle the pumping of messages.
-        status = __await_loop(client, contexts, awaiter);
-        error = errno;
+        status = __await_loop(client, contexts, awaiter, deadline);
     }
+    error = errno;
     __await_remove(client, awaiter);
 
 cleanup:
@@ -752,16 +838,72 @@ cleanup:
     mtx_destroy(&awaiter->mutex);
     free(awaiter);
     if (status) {
-        // keep the errno of the failed receive for the caller
+        // keep the errno of the failed wait for the caller
         errno = error;
     }
     return status;
+}
+
+// Turns a timeout into an absolute TIME_UTC deadline, which stays the same however
+// often a wait loops. Fails with EIO when the clock cannot be read.
+static int __deadline_from_timeout(uint32_t timeoutMs, struct timespec* deadline)
+{
+    if (timespec_get(deadline, TIME_UTC) != TIME_UTC) {
+        errno = EIO;
+        return -1;
+    }
+
+    deadline->tv_sec += timeoutMs / 1000;
+    deadline->tv_nsec += (long)(timeoutMs % 1000) * 1000000;
+    if (deadline->tv_nsec >= 1000000000) {
+        deadline->tv_sec++;
+        deadline->tv_nsec -= 1000000000;
+    }
+    return 0;
+}
+
+int gracht_client_await_multiple(
+        gracht_client_t*                client,
+        struct gracht_message_context** contexts,
+        int                             contextCount,
+        unsigned int                    flags)
+{
+    return __await_multiple(client, contexts, contextCount, flags, NULL);
+}
+
+int gracht_client_await_multiple_timeout(
+        gracht_client_t*                client,
+        struct gracht_message_context** contexts,
+        int                             contextCount,
+        unsigned int                    flags,
+        uint32_t                        timeoutMs)
+{
+    struct timespec deadline;
+
+    if (timeoutMs == 0) {
+        return __await_multiple(client, contexts, contextCount, flags, NULL);
+    }
+
+    if (__deadline_from_timeout(timeoutMs, &deadline)) {
+        return -1;
+    }
+    return __await_multiple(client, contexts, contextCount, flags, &deadline);
 }
 
 int gracht_client_await(gracht_client_t* client, struct gracht_message_context* context, unsigned int flags)
 {
     GRTRACE(GRSTR("gracht_client_await()"));
     return gracht_client_await_multiple(client, &context, 1, flags);
+}
+
+int gracht_client_await_timeout(
+        gracht_client_t*               client,
+        struct gracht_message_context* context,
+        unsigned int                   flags,
+        uint32_t                       timeoutMs)
+{
+    GRTRACE(GRSTR("gracht_client_await_timeout()"));
+    return gracht_client_await_multiple_timeout(client, &context, 1, flags, timeoutMs);
 }
 
 int gracht_client_get_buffer(gracht_client_t* client, gracht_buffer_t* buffer)

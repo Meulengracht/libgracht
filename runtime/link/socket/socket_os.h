@@ -26,6 +26,7 @@
 #include "utils.h"
 
 #if defined(MOLLENOS)
+#include <errno.h>
 #include <inet/socket.h>
 #include <ioset.h>
 #include <io.h>
@@ -40,8 +41,17 @@ static int socket_aio_add(int aio, int iod) {
 
 #define socket_aio_remove(aio, iod) ioset_ctrl(aio, IOSET_DEL, iod, NULL);
 
+// Waiting for a socket with a timeout is not available here yet.
+static inline int socket_wait_readable(int iod, int timeoutMs) {
+    (void)iod;
+    (void)timeoutMs;
+    errno = ENOTSUP;
+    return -1;
+}
+
 #elif defined(__linux__)
 #include <unistd.h>
+#include <poll.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 
@@ -54,6 +64,13 @@ static int socket_aio_add(int aio, int iod) {
 }
 
 #define socket_aio_remove(aio, iod) epoll_ctl(aio, EPOLL_CTL_DEL, iod, NULL)
+
+// Returns 1 when the socket has data, 0 when timeoutMs passed first, or -1 on errors.
+static inline int socket_wait_readable(int iod, int timeoutMs) {
+    struct pollfd entry = { .fd = iod, .events = POLLIN };
+    int           status = poll(&entry, 1, timeoutMs);
+    return status > 0 ? 1 : status;
+}
 
 #elif defined(_WIN32)
 #include <windows.h>
@@ -132,6 +149,13 @@ static int socket_aio_remove(gracht_handle_t aio, gracht_conn_t iod)
         return 0;
     }
     return -1;
+}
+
+// Returns 1 when the socket has data, 0 when timeoutMs passed first, or -1 on errors.
+static inline int socket_wait_readable(gracht_conn_t iod, int timeoutMs) {
+    WSAPOLLFD entry = { .fd = (SOCKET)iod, .events = POLLRDNORM };
+    int       status = WSAPoll(&entry, 1, timeoutMs);
+    return status > 0 ? 1 : status;
 }
 
 static inline void __set_nonblocking_if_needed(gracht_conn_t socket, unsigned int flags) {

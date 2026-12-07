@@ -51,6 +51,10 @@ struct TestLink {
     /* Called after a frame was delivered, so a test can queue the next one. */
     void (*Delivered)(struct TestLink* link);
     int Deliveries;
+    /* Receives that were given a deadline. A link with a deadline and no frame
+     * ready reports that the deadline passed, the way a real link would after
+     * waiting. */
+    int Deadlines;
 };
 
 static int Send(struct gracht_link* link, gracht_buffer_t* buffer, void* context)
@@ -61,7 +65,8 @@ static int Send(struct gracht_link* link, gracht_buffer_t* buffer, void* context
     return 0;
 }
 
-static int Receive(struct gracht_link* link, gracht_buffer_t* buffer, unsigned int flags)
+static int Receive(struct gracht_link* link, gracht_buffer_t* buffer, unsigned int flags,
+                   const struct timespec* deadline)
 {
     struct TestLink* test = (struct TestLink*)link;
     (void)flags;
@@ -70,9 +75,16 @@ static int Receive(struct gracht_link* link, gracht_buffer_t* buffer, unsigned i
         assert(gracht_client_abandon(test->Client, test->Waiting) == -1);
         assert(errno == EBUSY);
     }
+    if (deadline) {
+        test->Deadlines++;
+    }
     if (!test->Ready) {
         assert(++test->Idle < IDLE_LIMIT);
-        errno = test->IdleError ? test->IdleError : EAGAIN;
+        if (deadline) {
+            errno = ETIMEDOUT;
+        } else {
+            errno = test->IdleError ? test->IdleError : EAGAIN;
+        }
         return -1;
     }
     test->Ready = 0;
@@ -398,6 +410,48 @@ int main(int argc, char** argv)
         assert(gracht_client_await_multiple(client, both, 2, GRACHT_AWAIT_ALL) == 0);
         Result(client, &second, 77);
         Result(client, &context, context.message_id);
+        context = Request(client);
+    } else if (!strcmp(argv[1], "await-sync-timeout")) {
+        /* A synchronous wait with a time limit gives the link a deadline and
+         * ends with ETIMEDOUT when the link reports that it passed. The request
+         * stays pending and can be awaited again. After an abandon, its late
+         * answer is dropped and its receive buffer is given back. */
+        struct gracht_message_context second = Request(client);
+        struct gracht_message_context* both[] = {&context, &second};
+        errno = 0;
+        assert(gracht_client_await_timeout(client, &context, 0, 1000) == -1 && errno == ETIMEDOUT);
+        assert(link.Deadlines == 1 && link.Idle == 1);
+        Pending(client, &context);
+        errno = 0;
+        assert(gracht_client_await_multiple_timeout(client, both, 2, GRACHT_AWAIT_ANY, 1000) == -1);
+        assert(errno == ETIMEDOUT && link.Deadlines == 2);
+        Queue(&link, second.message_id, SERVICE, ACTION, MESSAGE_FLAG_RESPONSE, 12);
+        assert(gracht_client_await_multiple_timeout(client, both, 2, GRACHT_AWAIT_ANY, 1000) == 0);
+        Result(client, &second, 12);
+        assert(gracht_client_abandon(client, &context) == 0);
+        for (int i = 0; i < 16; ++i) {
+            Queue(&link, context.message_id, SERVICE, ACTION, MESSAGE_FLAG_RESPONSE, 13);
+            assert(gracht_client_wait_message(client, NULL, 0) == -1 && errno == ENOENT);
+        }
+        /* Without a time limit the link gets no deadline. */
+        context = Request(client);
+        Queue(&link, context.message_id, SERVICE, ACTION, MESSAGE_FLAG_RESPONSE, 14);
+        assert(gracht_client_await_timeout(client, &context, 0, 0) == 0);
+        assert(link.Deadlines == 3);
+        Result(client, &context, 14);
+        context = Request(client);
+    } else if (!strcmp(argv[1], "await-async-timeout")) {
+        /* An async wait with a time limit ends with ETIMEDOUT when no thread
+         * delivers the answer in time. The request stays pending, and a later
+         * wait finds the answer once it has been delivered. */
+        errno = 0;
+        assert(gracht_client_await_timeout(client, &context, GRACHT_AWAIT_ASYNC, 20) == -1);
+        assert(errno == ETIMEDOUT);
+        Pending(client, &context);
+        Queue(&link, context.message_id, SERVICE, ACTION, MESSAGE_FLAG_RESPONSE, 15);
+        assert(gracht_client_wait_message(client, NULL, 0) == 0);
+        assert(gracht_client_await_timeout(client, &context, GRACHT_AWAIT_ASYNC, 20) == 0);
+        Result(client, &context, 15);
         context = Request(client);
     } else if (!strcmp(argv[1], "unknown")) {
         for (int i = 0; i < 16; ++i) {

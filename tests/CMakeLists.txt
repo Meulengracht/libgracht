@@ -89,7 +89,8 @@ if (UNIX AND HAVE_PTHREAD)
 endif ()
 foreach (scenario pending correlation peer duplicate unknown event abandon
                   await-error-abandon await-result await-busy await-multiple
-                  await-sync-any await-sync-all await-sync-error)
+                  await-sync-any await-sync-all await-sync-error
+                  await-sync-timeout await-async-timeout)
     add_test(NAME client_runtime_${scenario} COMMAND client_runtime_test ${scenario})
 endforeach ()
 
@@ -156,6 +157,18 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND GRACHT_C_LINK_SOCKET)
         add_test(NAME server_socket_security_${transport}_pool COMMAND server_socket_security_test ${transport} pool)
         set_tests_properties(server_socket_security_${transport} server_socket_security_${transport}_pool PROPERTIES TIMEOUT 10)
     endforeach ()
+
+    add_executable(client_socket_timeout_test client/test_socket_timeout.c)
+    if (GRACHT_C_BUILD_STATIC)
+        target_link_libraries(client_socket_timeout_test gracht_static)
+    else ()
+        target_link_libraries(client_socket_timeout_test gracht)
+    endif ()
+    if (HAVE_PTHREAD)
+        target_link_libraries(client_socket_timeout_test pthread)
+    endif ()
+    add_test(NAME client_socket_timeout COMMAND client_socket_timeout_test)
+    set_tests_properties(client_socket_timeout PROPERTIES TIMEOUT 10)
 endif ()
 
 # Includes client.c to intercept the exact registration/wait boundary.
@@ -165,7 +178,7 @@ target_link_libraries(client_await_test gracht_static)
 if (UNIX AND HAVE_PTHREAD)
     target_link_libraries(client_await_test pthread)
 endif ()
-foreach (scenario early spurious all any normal duplicate concurrent-all concurrent-any)
+foreach (scenario early spurious all any normal duplicate concurrent-all concurrent-any sync-locked)
     add_test(NAME client_await_${scenario} COMMAND client_await_test ${scenario})
     set_tests_properties(client_await_${scenario} PROPERTIES TIMEOUT 10)
 endforeach ()

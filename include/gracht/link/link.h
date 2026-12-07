@@ -24,6 +24,7 @@
 #define __GRACHT_LINK_H__
 
 #include "../types.h"
+#include <time.h>
 
 // Supported link types that the server and client can communicate
 // The stream based link means that the client tries to connect in TCP-mode
@@ -109,10 +110,15 @@ struct server_link_ops {
 };
 
 // Client link API callbacks.
+// recv and peek take a deadline, an absolute TIME_UTC time. It is only used with
+// GRACHT_MESSAGE_BLOCK, and NULL waits until a message arrives. When the deadline
+// passes before a message arrives, the call returns -1 with errno ETIMEDOUT.
 typedef gracht_conn_t (*client_link_connect_fn)(struct gracht_link*);
-typedef int           (*client_link_recv_fn)(struct gracht_link*, struct gracht_buffer*, unsigned int flags);
+typedef int           (*client_link_recv_fn)(struct gracht_link*, struct gracht_buffer*, unsigned int flags,
+                                             const struct timespec* deadline);
 typedef int           (*client_link_send_fn)(struct gracht_link*, struct gracht_buffer*, void* messageContext);
-typedef int           (*client_link_peek_fn)(struct gracht_link*, uint32_t* messageLengthOut, uint16_t* serviceIdOut, unsigned int flags);
+typedef int           (*client_link_peek_fn)(struct gracht_link*, uint32_t* messageLengthOut, uint16_t* serviceIdOut,
+                                             unsigned int flags, const struct timespec* deadline);
 typedef void          (*client_link_destroy_fn)(struct gracht_link*);
 
 struct client_link_ops {

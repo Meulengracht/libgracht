@@ -73,7 +73,8 @@ static inline int get_ip_flags(unsigned int flags)
     return ipFlags;
 }
 
-static int vali_link_recv(struct gracht_link_vali* link, struct gracht_buffer* message, unsigned int flags)
+static int vali_link_recv(struct gracht_link_vali* link, struct gracht_buffer* message, unsigned int flags,
+                          const struct timespec* deadline)
 {
     IPCMessageContext_t credentials;
     int                 bytesRead;
@@ -90,9 +91,14 @@ static int vali_link_recv(struct gracht_link_vali* link, struct gracht_buffer* m
         &message->data[index],
         message->index - index,
         ipFlags,
+        deadline,
         &credentials
     );
     if (bytesRead < 0) {
+        // iprecv reports a passed deadline as ETIME, the link API as ETIMEDOUT.
+        if (errno == ETIME) {
+            errno = ETIMEDOUT;
+        }
         return bytesRead;
     }
 

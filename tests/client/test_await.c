@@ -8,17 +8,23 @@
 #include <stdio.h>
 #include <string.h>
 #include "thread_api.h"
+static int native_lock(mtx_t* mutex) { return mtx_lock(mutex); }
 static int native_unlock(mtx_t* mutex) { return mtx_unlock(mutex); }
 static int native_wait(cnd_t* condition, mtx_t* mutex) { return cnd_wait(condition, mutex); }
+static int test_lock(mtx_t*);
 static int test_unlock(mtx_t*);
 static int test_wait(cnd_t*, mtx_t*);
+#undef mtx_lock
 #undef mtx_unlock
 #undef cnd_wait
+#define mtx_lock test_lock
 #define mtx_unlock test_unlock
 #define cnd_wait test_wait
 #include "../../runtime/client.c"
+#undef mtx_lock
 #undef mtx_unlock
 #undef cnd_wait
+#define mtx_lock native_lock
 #define mtx_unlock native_unlock
 #define cnd_wait native_wait
 
@@ -42,6 +48,66 @@ static void complete(void)
 {
     gracht_control_error_invocation(test_client, ++responses, EIO);
     if (duplicate) gracht_control_error_invocation(test_client, responses, EIO);
+}
+
+/* Set when a synchronous waiter blocks on the link lock. */
+static int at_link_lock;
+
+static int test_lock(mtx_t* mutex)
+{
+    if (test_client && mutex == &test_client->wait_lock) {
+        native_lock(&gate);
+        at_link_lock = 1;
+        cnd_signal(&started);
+        native_unlock(&gate);
+    }
+    return native_lock(mutex);
+}
+
+static int link_receive(struct gracht_link* link, gracht_buffer_t* buffer, unsigned int flags,
+                        const struct timespec* deadline)
+{
+    (void)link; (void)buffer; (void)flags; (void)deadline;
+    assert(!"the answer was handled while the waiter queued for the link");
+    return -1;
+}
+
+static int sync_waiter(void* context)
+{
+    return gracht_client_await(test_client, context, 0);
+}
+
+/* A synchronous waiter queues for the link lock while the thread holding it
+ * handles the waiter's answer. Once it gets the lock, the waiter must see that
+ * its answer is there instead of reading the link, which has nothing more. */
+static void sync_locked(gracht_client_t* client, struct gracht_message_context* context)
+{
+    struct gracht_link link = {0};
+    thrd_t             worker;
+    int                status;
+
+    link.ops.client.recv = link_receive;
+    client->link = &link;
+    mtx_init(&client->wait_lock, mtx_plain);
+    mtx_init(&gate, mtx_plain);
+    cnd_init(&started);
+
+    native_lock(&client->wait_lock);
+    assert(!thrd_create(&worker, sync_waiter, context));
+    native_lock(&gate);
+    while (!at_link_lock) cnd_wait(&started, &gate);
+    native_unlock(&gate);
+
+    gracht_control_error_invocation(client, context->message_id, EIO);
+    native_unlock(&client->wait_lock);
+    assert(!thrd_join(worker, &status));
+    assert(status == 0);
+    assert(gracht_client_get_status(client, context) == GRACHT_MESSAGE_ERROR);
+    assert(gracht_client_abandon(client, context) == 0);
+
+    cnd_destroy(&started);
+    mtx_destroy(&gate);
+    mtx_destroy(&client->wait_lock);
 }
 
 static int test_unlock(mtx_t* mutex)
@@ -101,7 +167,8 @@ int main(int argc, char** argv)
         struct gracht_message_descriptor entry = {.id = id, .status = GRACHT_MESSAGE_INPROGRESS};
         gr_hashtable_set(&client.messages, &entry);
     }
-    if (!strcmp(argv[1], "early")) early = 1;
+    if (!strcmp(argv[1], "sync-locked")) sync_locked(&client, contexts[0]);
+    else if (!strcmp(argv[1], "early")) early = 1;
     else if (!strcmp(argv[1], "spurious")) spurious = 1;
     else if (!strcmp(argv[1], "all")) { flags |= GRACHT_AWAIT_ALL; count = 2; }
     else if (!strcmp(argv[1], "duplicate")) { flags |= GRACHT_AWAIT_ALL; count = 2; duplicate = 1; }
@@ -113,6 +180,7 @@ int main(int argc, char** argv)
     }
     else if (!strcmp(argv[1], "any")) count = 2;
     else assert(!strcmp(argv[1], "normal"));
+    if (!strcmp(argv[1], "sync-locked")) goto cleanup;
     awaited = contexts;
     awaited_count = concurrent ? 0 : count;
     assert(!gracht_client_await_multiple(&client, contexts, count, flags));
@@ -133,6 +201,7 @@ int main(int argc, char** argv)
         errno = 0;
         assert(gracht_client_abandon(&client, contexts[i]) == -1 && errno == ENOENT);
     }
+cleanup:
     gr_hashtable_destroy(&client.awaiters);
     gr_hashtable_destroy(&client.messages);
     mtx_destroy(&client.awaiters_lock);

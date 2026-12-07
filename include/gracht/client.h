@@ -26,13 +26,6 @@
 #include "types.h"
 #include "link/link.h"
 
-struct gracht_call_options {
-    uint32_t                 flags;
-    struct gracht_capability capability;
-    uint64_t                 timeout_ms;
-    void*                    user_context;
-};
-
 typedef struct gracht_client_configuration {
     // Link operations, which can be filled by any link-implementation under <link/*>
     // these provide the underlying link implementation like a socket interface or a serial interface.
@@ -207,6 +200,18 @@ GRACHTAPI int gracht_client_await(gracht_client_t* client, struct gracht_message
  *             Without GRACHT_AWAIT_ALL the wait returns as soon as one of the messages is done, in both modes.
  */
 GRACHTAPI int gracht_client_await_multiple(gracht_client_t* client, struct gracht_message_context** contexts, int count, unsigned int flags);
+
+/**
+ * The same waits as gracht_client_await and gracht_client_await_multiple, with a time limit.
+ * When timeoutMs passes before the wait is done, the call returns -1 with errno ETIMEDOUT.
+ * The awaited messages stay pending: the caller can await them again, read their status
+ * or abandon them. A response that arrives after an abandon is dropped. The server is not
+ * told about the timeout, and may still carry out the call.
+ *
+ * @param timeoutMs The time limit in milliseconds. 0 waits without a time limit.
+ */
+GRACHTAPI int gracht_client_await_timeout(gracht_client_t* client, struct gracht_message_context* context, unsigned int flags, uint32_t timeoutMs);
+GRACHTAPI int gracht_client_await_multiple_timeout(gracht_client_t* client, struct gracht_message_context** contexts, int count, unsigned int flags, uint32_t timeoutMs);
 
 GRACHTAPI int gracht_client_get_stream_buffer(gracht_client_t* client, gracht_buffer_t* buffer);
 GRACHTAPI int gracht_client_get_stream_buffer_sized(gracht_client_t* client, uint32_t requiredSize, gracht_buffer_t* buffer);
