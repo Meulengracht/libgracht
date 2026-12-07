@@ -379,10 +379,11 @@ static int __lock_link(
         status = mtx_lock(&client->wait_lock);
     }
 
-    if (status == thrd_timedout) {
-        errno = ETIMEDOUT;
+    if (status == thrd_success) {
+        return 0;
     }
-    return status == thrd_success ? 0 : -1;
+    errno = status == thrd_timedout ? ETIMEDOUT : EIO;
+    return -1;
 }
 
 // Reads one message from the link and handles it. The caller holds wait_lock,
