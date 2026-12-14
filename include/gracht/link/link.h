@@ -110,7 +110,8 @@ struct server_link_ops {
 };
 
 // Client link API callbacks.
-// recv and peek take a deadline, an absolute TIME_UTC time. It is only used with
+// recv and peek take a deadline, an absolute time on GRACHT_DEADLINE_BASE
+// (thread_api.h: TIME_MONOTONIC on Vali, TIME_UTC elsewhere). It is only used with
 // GRACHT_MESSAGE_BLOCK, and NULL waits until a message arrives. When the deadline
 // passes before a message arrives, the call returns -1 with errno ETIMEDOUT.
 typedef gracht_conn_t (*client_link_connect_fn)(struct gracht_link*);

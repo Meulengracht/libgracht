@@ -170,4 +170,41 @@ static inline int thrd_join(thrd_t thrp, int* exitCode) {
 #error "Undefined platform for threads"
 #endif
 
+// GRACHT_DEADLINE_BASE is the timespec_get time base of every deadline in
+// gracht: the timed waits below, and the deadline that recv and peek of a
+// client link take. gracht_mtx_timedlock and gracht_cnd_timedwait wait until a
+// deadline on that base.
+// On Vali every wait takes a time on the monotonic clock, so the waits go to
+// usched directly. The C11 calls there take a TIME_UTC time and would follow
+// a change of the wall clock between two waits of one loop.
+// Elsewhere the deadline is TIME_UTC, as the C11, pthread and Windows waits
+// above take it.
+#if defined(__VALI__)
+#include <errno.h>
+#include <os/usched/cond.h>
+#include <os/usched/mutex.h>
+
+#define GRACHT_DEADLINE_BASE TIME_MONOTONIC
+
+static inline int gracht_mtx_timedlock(mtx_t* mtx, const struct timespec* deadline)
+{
+    if (usched_mtx_timedlock(mtx, deadline) == 0) {
+        return thrd_success;
+    }
+    return errno == ETIME ? thrd_timedout : thrd_error;
+}
+
+static inline int gracht_cnd_timedwait(cnd_t* cnd, mtx_t* mtx, const struct timespec* deadline)
+{
+    if (usched_cnd_timedwait(cnd, mtx, deadline) == 0) {
+        return thrd_success;
+    }
+    return errno == ETIME ? thrd_timedout : thrd_error;
+}
+#else
+#define GRACHT_DEADLINE_BASE TIME_UTC
+#define gracht_mtx_timedlock mtx_timedlock
+#define gracht_cnd_timedwait cnd_timedwait
+#endif
+
 #endif // !__GRACHT_THREADS_H__

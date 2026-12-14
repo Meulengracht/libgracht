@@ -106,7 +106,8 @@ int gracht_vali_send(int iod, IPCAddress_t* address,
     struct timespec* until = NULL;
    
     if (timeoutMs) {
-        if (timespec_get(&deadline, TIME_UTC) != TIME_UTC) { 
+        // ipsend takes an absolute time on the monotonic clock.
+        if (timespec_get(&deadline, TIME_MONOTONIC) != TIME_MONOTONIC) {
             errno = EIO;
             return -1; 
         }

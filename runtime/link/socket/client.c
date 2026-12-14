@@ -30,6 +30,7 @@
 #include <time.h>
 
 #include "socket_os.h"
+#include "thread_api.h"
 
 // Waits until the socket has data, when the caller blocks with a deadline. The
 // recv calls that follow then find the data. Returns -1 with errno ETIMEDOUT
@@ -46,7 +47,8 @@ static int socket_link_wait_deadline(struct gracht_link_socket* link, unsigned i
         return 0;
     }
 
-    if (timespec_get(&now, TIME_UTC) != TIME_UTC) {
+    // The deadline is a time on GRACHT_DEADLINE_BASE (thread_api.h).
+    if (timespec_get(&now, GRACHT_DEADLINE_BASE) != GRACHT_DEADLINE_BASE) {
         errno = EIO;
         return -1;
     }

@@ -407,7 +407,7 @@ static int __lock_link(
     }
 
     if (deadline) {
-        status = mtx_timedlock(&client->wait_lock, deadline);
+        status = gracht_mtx_timedlock(&client->wait_lock, deadline);
     } else {
         status = mtx_lock(&client->wait_lock);
     }
@@ -747,7 +747,7 @@ static int __await_signal(
     while (__is_awaiter_pending(awaiter, awaiter->flags)) {
         if (!deadline) {
             cnd_wait(&awaiter->event, &awaiter->mutex);
-        } else if (cnd_timedwait(&awaiter->event, &awaiter->mutex, deadline) == thrd_timedout) {
+        } else if (gracht_cnd_timedwait(&awaiter->event, &awaiter->mutex, deadline) == thrd_timedout) {
             // A response may have arrived together with the timeout.
             if (__is_awaiter_pending(awaiter, awaiter->flags)) {
                 errno = ETIMEDOUT;
@@ -878,11 +878,11 @@ cleanup:
     return status;
 }
 
-// Turns a timeout into an absolute TIME_UTC deadline, which stays the same however
-// often a wait loops. Fails with EIO when the clock cannot be read.
+// Turns a timeout into an absolute deadline on GRACHT_DEADLINE_BASE, which stays
+// the same however often a wait loops. Fails with EIO when the clock cannot be read.
 static int __deadline_from_timeout(uint32_t timeoutMs, struct timespec* deadline)
 {
-    if (timespec_get(deadline, TIME_UTC) != TIME_UTC) {
+    if (timespec_get(deadline, GRACHT_DEADLINE_BASE) != GRACHT_DEADLINE_BASE) {
         errno = EIO;
         return -1;
     }
