@@ -26,7 +26,9 @@
 #include "gracht/types.h"
 #include "queue.h"
 
-#define SERVER_WORKER_DEFAULT_QUEUE_SIZE 32
+// The number of messages a server has room for with each of its workers. The receive
+// pool has this many buffers for each worker, and so has the queue of the workers.
+#define SERVER_MESSAGES_PER_WORKER 32
 
 // forward declarations
 struct gracht_server;
@@ -82,5 +84,15 @@ void server_invoke_action(struct gracht_server* server, struct gracht_message* r
  * @param recvMessage A pointer to the message structure.
  */
 void server_cleanup_message(struct gracht_server* server, struct gracht_message* recvMessage);
+
+/**
+ * Defined in server.c
+ * Tells the client that its request failed. The client gets one error event of the control
+ * protocol, which ends the wait for an answer. A failure to send the event is logged.
+ * 
+ * @param message The request. It must hold a complete message header.
+ * @param error The errno value the client gets.
+ */
+void server_report_error(const struct gracht_message* message, int error);
 
 #endif // !__SERVER_PRIVATE_H__

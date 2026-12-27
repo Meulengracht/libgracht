@@ -46,7 +46,7 @@ typedef intptr_t atomic_uint_least16_t;
 typedef intptr_t atomic_int_least32_t;
 typedef intptr_t atomic_uint_least32_t;
 typedef intptr_t atomic_int_least64_t;
-typedef intptr_t atomic_uint_least64_t;
+typedef int64_t  atomic_uint_least64_t;
 typedef intptr_t atomic_int_fast8_t;
 typedef intptr_t atomic_uint_fast8_t;
 typedef intptr_t atomic_int_fast16_t;
@@ -77,6 +77,39 @@ static inline int atomic_compare_exchange_strong(
     intptr_t old = *expected;
     *expected = (intptr_t)InterlockedCompareExchangePointer(
         (PVOID *)object, (PVOID)desired, (PVOID)old);
+    return *expected == old;
+}
+
+#define atomic_init(object, value) \
+    ((void)(*(object) = (value)))
+
+// The operations below ignore the memory order. They always use the strongest one.
+#ifdef _WIN64
+#define atomic_load_explicit(object, order) \
+    atomic_load(object)
+#else
+// A plain read of 64 bits is done in two halves on Win32. An exchange of 0 with 0
+// reads both at once and changes nothing.
+#define atomic_load_explicit(object, order)                                 \
+    (sizeof(*(object)) == sizeof(LONG64) ?                                  \
+        InterlockedCompareExchange64((LONG64 volatile *)(object), 0, 0) :   \
+        (LONG64)atomic_load(object))
+#endif
+
+// Not for atomic_uint_least64_t, as Win32 writes 64 bits in two halves.
+#define atomic_store_explicit(object, desired, order) \
+    atomic_store(object, desired)
+
+// Only for atomic_uint_least64_t.
+#define atomic_compare_exchange_weak_explicit(object, expected, desired, success, failure) \
+    gracht_atomic_compare_exchange_64(object, expected, desired)
+
+static inline int gracht_atomic_compare_exchange_64(
+    int64_t *object, uint64_t *expected, uint64_t desired)
+{
+    uint64_t old = *expected;
+    *expected = (uint64_t)InterlockedCompareExchange64(
+        (LONG64 volatile *)object, (LONG64)desired, (LONG64)old);
     return *expected == old;
 }
 

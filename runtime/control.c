@@ -87,6 +87,17 @@ void __gracht_unsubscribe_internal(struct gracht_message* __message, gracht_buff
     gracht_control_unsubscribe_invocation(__message, __protocol);
 }
 
+void gracht_control_write_error(gracht_buffer_t* buffer, const uint32_t messageId, const int errorCode)
+{
+    serialize_uint32_t(buffer, 0);
+    serialize_uint32_t(buffer, GRACHT_MESSAGE_HEADER_SIZE + sizeof(uint32_t) + sizeof(int));
+    serialize_uint16_t(buffer, SERVICE_GRACHT_CONTROL_ID);
+    serialize_uint8_t(buffer, SERVICE_GRACHT_CONTROL_EVENT_ERROR_ID);
+    serialize_uint8_t(buffer, MESSAGE_FLAG_EVENT);
+    serialize_uint32_t(buffer, messageId);
+    serialize_int(buffer, errorCode);
+}
+
 int gracht_control_event_error_single(gracht_server_t* server, const gracht_conn_t client, const uint32_t messageId, const int errorCode)
 {
     gracht_buffer_t __buffer;
@@ -97,13 +108,7 @@ int gracht_control_event_error_single(gracht_server_t* server, const gracht_conn
         return __status;
     }
 
-    serialize_uint32_t(&__buffer, 0);
-    serialize_uint32_t(&__buffer, 0);
-    serialize_uint16_t(&__buffer, SERVICE_GRACHT_CONTROL_ID);
-    serialize_uint8_t(&__buffer, SERVICE_GRACHT_CONTROL_EVENT_ERROR_ID);
-    serialize_uint8_t(&__buffer, MESSAGE_FLAG_EVENT);
-    serialize_uint32_t(&__buffer, messageId);
-    serialize_int(&__buffer, errorCode);
+    gracht_control_write_error(&__buffer, messageId, errorCode);
     __status = gracht_server_send_event(server, client, &__buffer, 0);
     return __status;
 }
@@ -118,13 +123,7 @@ int gracht_control_event_error_all(gracht_server_t* server, const uint32_t messa
         return __status;
     }
 
-    serialize_uint32_t(&__buffer, 0);
-    serialize_uint32_t(&__buffer, 0);
-    serialize_uint16_t(&__buffer, SERVICE_GRACHT_CONTROL_ID);
-    serialize_uint8_t(&__buffer, SERVICE_GRACHT_CONTROL_EVENT_ERROR_ID);
-    serialize_uint8_t(&__buffer, MESSAGE_FLAG_EVENT);
-    serialize_uint32_t(&__buffer, messageId);
-    serialize_int(&__buffer, errorCode);
+    gracht_control_write_error(&__buffer, messageId, errorCode);
     __status = gracht_server_broadcast_event(server, &__buffer, 0);
     return __status;
 }

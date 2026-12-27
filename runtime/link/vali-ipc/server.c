@@ -37,8 +37,7 @@
 struct vali_link_client {
     struct gracht_server_client base;
     IPCAddress_t                address;
-    int                         link;
-    uint32_t                    send_timeout_ms;
+    struct gracht_link_vali*    link;
 };
 
 static int vali_link_send_client(struct vali_link_client* client,
@@ -52,7 +51,7 @@ static int vali_link_send_client(struct vali_link_client* client,
     addr.Data.GlobalHandleID = (uuid_t)client->base.handle;
 
     // send to connection-less client (all of them)
-    status = gracht_vali_send(client->link, &addr, data->data, data->index, client->send_timeout_ms);
+    status = gracht_vali_send(client->link, &addr, data->data, data->index);
     if (status) {
         return status;
     }
@@ -87,8 +86,7 @@ static int vali_link_create_client(struct gracht_link_vali* link, struct gracht_
 
     memset(client, 0, sizeof(struct vali_link_client));
     client->base.handle = message->client;
-    client->link = link->base.connection;
-    client->send_timeout_ms = link->send_timeout_ms;
+    client->link = link;
 
     client->address.Type = IPC_ADDRESS_HANDLE;
     client->address.Data.GlobalHandleID = message->client;
@@ -122,20 +120,16 @@ static int vali_link_accept(struct gracht_link_vali*      link,
     return -1;
 }
 
-static inline int get_ip_flags(unsigned int flags)
-{
-    int ipFlags = 0;
-    if (!(flags & GRACHT_MESSAGE_BLOCK)) {
-        ipFlags |= IPC_DONTWAIT;
-    }
-    return ipFlags;
-}
-
+// Reads one message from the ring. Never waits, also not with GRACHT_MESSAGE_BLOCK. An
+// empty ring gives -1 with errno ENODATA.
+// The server calls this for each event of its set, and the ring can be empty by then. The
+// kernel writes a message first and reports the ring after that, so the message may have
+// been read before its event arrives. The caller is the event loop of the program. If it
+// waited here, a driver would handle no interrupt until the next message.
 static int vali_link_recv(struct gracht_link_vali* link, struct gracht_message* context, unsigned int flags)
 {
     IPCMessageContext_t credentials;
     int                 bytesRead;
-    int                 ipFlags = get_ip_flags(flags);
     TRACE("vali_link_recv %u", flags);
 
     if (link->base.type != gracht_link_packet_based) {
@@ -148,7 +142,7 @@ static int vali_link_recv(struct gracht_link_vali* link, struct gracht_message* 
         link->base.connection,
         &context->payload[0],
         context->index,
-        ipFlags,
+        IPC_DONTWAIT,
         NULL,
         &credentials
     );
@@ -185,7 +179,7 @@ static int vali_link_send(struct gracht_link_vali* link,
     addr.Data.GlobalHandleID = messageContext->client;
 
     // send to connection-less client (all of them)
-    status = gracht_vali_send(link->base.connection, &addr, data->data, data->index, link->send_timeout_ms);
+    status = gracht_vali_send(link, &addr, data->data, data->index);
     if (status) {
         return status;
     }
@@ -197,6 +191,8 @@ static void vali_link_destroy(struct gracht_link_vali* link, gracht_handle_t set
     if (!link) {
         return;
     }
+
+    gracht_vali_queue_close(link);
 
     // remove the link
     if (link->base.connection > 0) {
@@ -218,8 +214,7 @@ static int vali_link_setup(struct gracht_link_vali* link, gracht_handle_t set_ha
     }
 
     // create an ipc context
-    link->base.connection = ipcontext(0x4000, &link->address); /* 16kB */
-    if (link->base.connection == GRACHT_CONN_INVALID) {
+    if (gracht_vali_open(link, &link->address) == GRACHT_CONN_INVALID) {
         return GRACHT_CONN_INVALID;
     }
 

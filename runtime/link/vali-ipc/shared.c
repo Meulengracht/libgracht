@@ -23,12 +23,14 @@
  */
 
 #include <errno.h>
+#include <internal/_utils.h>
 #include <ipcontext.h>
-#include <time.h>
 #include "gracht/link/vali.h"
 #include "private.h"
 #include <inet/socket.h>
 #include <inet/local.h>
+#include <io.h>
+#include <logging.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -94,33 +96,43 @@ void gracht_link_vali_set_address(struct gracht_link_vali* link, IPCAddress_t* a
     memcpy(&link->address, address, sizeof(IPCAddress_t));
 }
 
-void gracht_link_vali_set_send_timeout(struct gracht_link_vali* link, uint32_t milliseconds)
+void gracht_link_vali_set_send_mode(struct gracht_link_vali* link, enum gracht_link_vali_send_mode mode)
 {
-    link->send_timeout_ms = milliseconds;
+    link->send_mode = mode;
 }
 
-int gracht_vali_send(int iod, IPCAddress_t* address,
-    const void* data, unsigned int length, uint32_t timeoutMs)
+int gracht_vali_open(struct gracht_link_vali* link, IPCAddress_t* address)
 {
-    struct timespec  deadline;
-    struct timespec* until = NULL;
-   
-    if (timeoutMs) {
-        // ipsend takes an absolute time on the monotonic clock.
-        if (timespec_get(&deadline, TIME_MONOTONIC) != TIME_MONOTONIC) {
-            errno = EIO;
-            return -1; 
-        }
-
-        deadline.tv_sec += timeoutMs / 1000;
-        deadline.tv_nsec += (long)(timeoutMs % 1000) * 1000000;
-        
-        if (deadline.tv_nsec >= 1000000000) {
-            deadline.tv_sec++;
-            deadline.tv_nsec -= 1000000000; 
-        }
-        until = &deadline;
+    // 16kB should be more than enough
+    link->base.connection = ipcontext(0x4000, address);
+    if (link->base.connection == GRACHT_CONN_INVALID) {
+        return GRACHT_CONN_INVALID;
     }
-    
-    return ipsend(iod, address, data, length, until);
+
+    link->handle_id = GetNativeHandle(link->base.connection);
+    if (link->handle_id == UUID_INVALID) {
+        GRERROR(GRSTR("gracht: the ring of descriptor %i has no handle"), link->base.connection);
+        close(link->base.connection);
+        link->base.connection = GRACHT_CONN_INVALID;
+        errno = EBADF;
+        return GRACHT_CONN_INVALID;
+    }
+    return link->base.connection;
+}
+
+int gracht_vali_send(struct gracht_link_vali* link, IPCAddress_t* address, const void* data, unsigned int length)
+{
+    int status;
+
+    // Without a queue for the receiver the message goes straight into the ring. A send
+    // without a deadline never waits. Most of the time the link has no queue at all, and
+    // the read of the count is all that a send costs then.
+    if (atomic_load_explicit(&link->queues_in_use, memory_order_acquire) == 0 ||
+        !gracht_vali_has_queue(link, address)) {
+        status = ipsend(link->base.connection, address, data, length, NULL);
+        if (status == 0 || errno != EBUSY || link->send_mode == GRACHT_LINK_VALI_SEND_NO_WAIT) {
+            return status;
+        }
+    }
+    return gracht_vali_queue_send(link, address, data, length);
 }

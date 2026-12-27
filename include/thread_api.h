@@ -38,12 +38,15 @@
 #elif defined(HAVE_PTHREAD)
 #include <errno.h>
 #include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
 
 typedef pthread_mutex_t mtx_t;
 typedef pthread_cond_t cnd_t;
 typedef pthread_t thrd_t;
 
 #define thrd_success  0
+#define thrd_error    -1
 #define thrd_timedout ETIMEDOUT
 
 #define mtx_plain NULL
@@ -60,9 +63,50 @@ typedef pthread_t thrd_t;
 #define cnd_wait      pthread_cond_wait
 #define cnd_timedwait pthread_cond_timedwait
 #define cnd_signal    pthread_cond_signal
+#define cnd_broadcast pthread_cond_broadcast
 
-#define thrd_join(thr, ret)          pthread_join(thr, (void**)ret)
-#define thrd_create(thrp, func, arg) pthread_create(thrp, NULL, func, arg)
+struct gracht_thread_start {
+    int (*function)(void*);
+    void* argument;
+};
+
+// A C11 thread function returns an int and one of pthreads a pointer. A call through
+// the wrong type is undefined, so each thread starts here and calls its function.
+static inline void* gracht_thread_main(void* context) {
+    struct gracht_thread_start start = *(struct gracht_thread_start*)context;
+
+    free(context);
+    return (void*)(intptr_t)start.function(start.argument);
+}
+
+static inline int thrd_create(thrd_t* thrp, int (*function)(void*), void* argument) {
+    struct gracht_thread_start* start = malloc(sizeof(struct gracht_thread_start));
+
+    if (start == NULL) {
+        return thrd_error;
+    }
+
+    start->function = function;
+    start->argument = argument;
+    if (pthread_create(thrp, NULL, gracht_thread_main, start) != 0) {
+        free(start);
+        return thrd_error;
+    }
+    return thrd_success;
+}
+
+// exitCode can be NULL when the caller does not need the result.
+static inline int thrd_join(thrd_t thr, int* exitCode) {
+    void* result;
+
+    if (pthread_join(thr, &result) != 0) {
+        return thrd_error;
+    }
+    if (exitCode != NULL) {
+        *exitCode = (int)(intptr_t)result;
+    }
+    return thrd_success;
+}
 
 #elif defined(_WIN32)
 #include <time.h>
@@ -137,6 +181,12 @@ static inline int cnd_signal(cnd_t* cnd)
     return thrd_success;
 }
 
+static inline int cnd_broadcast(cnd_t* cnd)
+{
+    WakeAllConditionVariable(cnd);
+    return thrd_success;
+}
+
 static inline int cnd_wait(cnd_t* cnd, mtx_t* mtx)
 {
     BOOL status = SleepConditionVariableCS(cnd, mtx, INFINITE);
@@ -160,11 +210,20 @@ static inline int thrd_create(thrd_t* thrp, int (*start)(void*), void* arg) {
     return 0;
 }
 
+// exitCode can be NULL when the caller does not need the result.
 static inline int thrd_join(thrd_t thrp, int* exitCode) {
-    BOOL status;
+    DWORD result;
+    BOOL  status;
+
     WaitForSingleObject(thrp, INFINITE);
-    status = GetExitCodeThread(thrp, (LPDWORD)exitCode);
-    return status == TRUE ? thrd_success : thrd_error;
+    status = GetExitCodeThread(thrp, &result);
+    if (status != TRUE) {
+        return thrd_error;
+    }
+    if (exitCode != NULL) {
+        *exitCode = (int)result;
+    }
+    return thrd_success;
 }
 #else
 #error "Undefined platform for threads"

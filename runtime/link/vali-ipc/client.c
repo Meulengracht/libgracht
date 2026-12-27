@@ -40,13 +40,7 @@ static int vali_link_connect(struct gracht_link_vali* link)
         return -1;
     }
 
-    // create an ipc context, 16kb should be more than enough
-    link->base.connection = ipcontext(0x4000, NULL);
-    if (link->base.connection == GRACHT_CONN_INVALID) {
-        return -1;
-    }
-
-    return link->base.connection;
+    return gracht_vali_open(link, NULL);
 }
 
 static int vali_link_send(struct gracht_link_vali* link,
@@ -55,8 +49,7 @@ static int vali_link_send(struct gracht_link_vali* link,
 {
     int status;
 
-    status = gracht_vali_send(link->base.connection, &context->address,
-        message->data, message->index, link->send_timeout_ms);
+    status = gracht_vali_send(link, &context->address, message->data, message->index);
     if (status) {
         errno = (EPIPE);
         return -1;
@@ -114,6 +107,7 @@ static void vali_link_destroy(struct gracht_link_vali* link)
         return;
     }
 
+    gracht_vali_queue_close(link);
     if (link->base.connection != GRACHT_CONN_INVALID) {
         close(link->base.connection);
     }

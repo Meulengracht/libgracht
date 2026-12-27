@@ -25,9 +25,13 @@
 
 #include <stdint.h>
 
+/**
+ * A ring of pointers with a fixed capacity. first_index is always below the capacity and
+ * count is never above it, so the ring works for any capacity and any number of pointers.
+ */
 struct gr_queue {
-    unsigned int dequeue_index;
-    unsigned int queue_index;
+    unsigned int first_index; // the pointer that comes out next
+    unsigned int count;       // the pointers in the ring
     unsigned int capacity;
     uintptr_t*   elements;
 };

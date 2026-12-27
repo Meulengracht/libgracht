@@ -25,67 +25,97 @@
 #include <errno.h>
 #include <stdlib.h>
 
-enum gracht_worker_state {
-    WORKER_STARTUP = 0,
-    WORKER_ALIVE,
-    WORKER_SHUTDOWN_REQUEST,
-    WORKER_SHUTDOWN
-};
-
-struct gracht_worker {
-    thrd_t          id;
-    mtx_t           sync_object;
-    struct gr_queue job_queue;
-    cnd_t           signal;
-    int             state;
-};
-
-struct gracht_worker_context {
-    struct gracht_worker* worker;
-    struct gracht_server* server;
+enum gracht_worker_pool_state {
+    WORKER_POOL_RUNNING,
+    WORKER_POOL_SHUTDOWN_REQUESTED
 };
 
 struct gracht_worker_pool {
-    struct gracht_worker* workers;
-    int                   worker_count;
-    int                   rr_index; // no loadbalancing atm
+    struct gracht_server*         server;
+    thrd_t*                       workers;
+    int                           worker_count; // the workers that were started
+    mtx_t                         sync_object;  // protects messages and state
+    cnd_t                         signal;       // a message was queued, or the state has changed
+    struct gr_queue               messages;     // the received messages that wait for a worker
+    enum gracht_worker_pool_state state;
 };
 
-static int  worker_dowork(void*);
-static void initialize_worker(struct gracht_server*, struct gracht_worker*);
-static void cleanup_worker(struct gracht_worker*);
+static int worker_dowork(void*);
+
+// Creates the pool without a worker.
+static struct gracht_worker_pool* __create_pool(struct gracht_server* server, int numberOfWorkers)
+{
+    struct gracht_worker_pool* pool;
+
+    pool = malloc(sizeof(struct gracht_worker_pool));
+    if (!pool) {
+        errno = ENOMEM;
+        return NULL;
+    }
+
+    pool->server       = server;
+    pool->worker_count = 0;
+    pool->state        = WORKER_POOL_RUNNING;
+    pool->workers      = malloc(sizeof(thrd_t) * numberOfWorkers);
+    if (!pool->workers) {
+        errno = ENOMEM;
+        goto free_pool;
+    }
+
+    // Every message of the receive pool fits at the same time, as that pool has as
+    // many buffers. Only messages from the stream pools can find the queue full.
+    if (gr_queue_construct(&pool->messages, (unsigned int)numberOfWorkers * SERVER_MESSAGES_PER_WORKER)) {
+        goto free_workers;
+    }
+
+    if (mtx_init(&pool->sync_object, mtx_plain) != thrd_success) {
+        errno = ENOMEM;
+        goto free_messages;
+    }
+
+    if (cnd_init(&pool->signal) != thrd_success) {
+        errno = ENOMEM;
+        goto destroy_lock;
+    }
+    return pool;
+
+destroy_lock:
+    mtx_destroy(&pool->sync_object);
+free_messages:
+    gr_queue_destroy(&pool->messages);
+free_workers:
+    free(pool->workers);
+free_pool:
+    free(pool);
+    return NULL;
+}
 
 int gracht_worker_pool_create(struct gracht_server* server, int numberOfWorkers, struct gracht_worker_pool** poolOut)
 {
     struct gracht_worker_pool* pool;
-    struct gracht_worker*      workers;
-    size_t                     allocSize;
-    int                        i;
 
-    if (!poolOut || numberOfWorkers < 0) {
+    if (!poolOut || numberOfWorkers <= 0) {
         errno = EINVAL;
         return -1;
     }
 
-    allocSize = sizeof(struct gracht_worker) * numberOfWorkers;
-    workers = malloc(allocSize);
-    if (!workers) {
-        errno = ENOMEM;
-        return -1;
-    }
-
-    pool = malloc(sizeof(struct gracht_worker_pool));
+    pool = __create_pool(server, numberOfWorkers);
     if (!pool) {
-        free(workers);
-        errno = ENOMEM;
+        GRERROR(GRSTR("gracht_worker_pool_create: failed to create the pool: %i"), errno);
         return -1;
     }
 
-    pool->workers = workers;
-    pool->worker_count = numberOfWorkers;
-    pool->rr_index = 0;
-    for (i = 0; i < numberOfWorkers; i++) {
-        initialize_worker(server, &pool->workers[i]);
+    while (pool->worker_count < numberOfWorkers) {
+        if (thrd_create(&pool->workers[pool->worker_count], worker_dowork, pool) != thrd_success) {
+            GRERROR(GRSTR("gracht_worker_pool_create: failed to start worker %i of %i"),
+                    pool->worker_count + 1, numberOfWorkers);
+
+            // This stops the workers that were started.
+            gracht_worker_pool_destroy(pool);
+            errno = EAGAIN;
+            return -1;
+        }
+        pool->worker_count++;
     }
 
     *poolOut = pool;
@@ -94,123 +124,88 @@ int gracht_worker_pool_create(struct gracht_server* server, int numberOfWorkers,
 
 void gracht_worker_pool_destroy(struct gracht_worker_pool* pool)
 {
-    int exitCode;
-    int i;
+    struct gracht_message* message;
+    int                    i;
 
     if (!pool) {
         return;
     }
 
-    // destroy pool of workers
-    for (i = 0; i < pool->worker_count; i++) {
-        pool->workers[i].state = WORKER_SHUTDOWN_REQUEST;
-        cnd_signal(&pool->workers[i].signal);
+    mtx_lock(&pool->sync_object);
+    pool->state = WORKER_POOL_SHUTDOWN_REQUESTED;
+    cnd_broadcast(&pool->signal);
+    mtx_unlock(&pool->sync_object);
 
-        // wait for cleanup
-        thrd_join(pool->workers[i].id, &exitCode);
-        cleanup_worker(&pool->workers[i]);
+    // wait for the workers, each finishes the message it handles
+    for (i = 0; i < pool->worker_count; i++) {
+        if (thrd_join(pool->workers[i], NULL) != thrd_success) {
+            GRERROR(GRSTR("gracht_worker_pool_destroy: failed to wait for worker %i"), i + 1);
+        }
+    }
+
+    // No other thread uses the pool any more. The messages that are left are
+    // returned and not handled.
+    message = gr_queue_dequeue(&pool->messages);
+    while (message) {
+        server_cleanup_message(pool->server, message);
+        message = gr_queue_dequeue(&pool->messages);
     }
 
     // cleanup resources
+    cnd_destroy(&pool->signal);
+    mtx_destroy(&pool->sync_object);
+    gr_queue_destroy(&pool->messages);
     free(pool->workers);
     free(pool);
 }
 
 void gracht_worker_pool_dispatch(struct gracht_worker_pool* pool, struct gracht_message* recvMessage)
 {
-    struct gracht_worker* worker;
+    int status;
 
     if (!pool || !recvMessage) {
         return;
     }
 
-    worker = &pool->workers[pool->rr_index];
-    mtx_lock(&worker->sync_object);
-    gr_queue_enqueue(&worker->job_queue, recvMessage);
-    mtx_unlock(&worker->sync_object);
-    cnd_signal(&worker->signal);
-
-    // increase round robin index and handle limit
-    pool->rr_index++;
-    if (pool->rr_index == pool->worker_count) {
-        pool->rr_index = 0;
-    }
-}
-
-static void initialize_worker(struct gracht_server* server, struct gracht_worker* worker)
-{
-    struct gracht_worker_context* context;
-
-    context = malloc(sizeof(struct gracht_worker_context));
-    if (!context) {
-        GRERROR(GRSTR("initialize_worker: failed to allocate memory for worker context"));
+    mtx_lock(&pool->sync_object);
+    status = gr_queue_enqueue(&pool->messages, recvMessage);
+    mtx_unlock(&pool->sync_object);
+    if (!status) {
+        cnd_signal(&pool->signal);
         return;
     }
 
-    context->worker = worker;
-    context->server = server;
-
-    gr_queue_construct(&worker->job_queue, SERVER_WORKER_DEFAULT_QUEUE_SIZE);
-    mtx_init(&worker->sync_object, mtx_plain);
-    cnd_init(&worker->signal);
-    worker->state = WORKER_STARTUP;
-
-    if (thrd_create(&worker->id, worker_dowork, context) != thrd_success) {
-        GRERROR(GRSTR("initialize_worker: failed to create worker-thread"));
-    }
-}
-
-static void cleanup_worker(struct gracht_worker* worker)
-{
-    mtx_destroy(&worker->sync_object);
-    cnd_destroy(&worker->signal);
-    gr_queue_destroy(&worker->job_queue);
+    // The queue is full, so no worker will handle the request. Its client waits for
+    // an answer, and its pool has a fixed number of buffers, so neither may be
+    // forgotten.
+    GRERROR(GRSTR("gracht_worker_pool_dispatch: no room in the queue for a message"));
+    server_report_error(recvMessage, EBUSY);
+    server_cleanup_message(pool->server, recvMessage);
 }
 
 static int worker_dowork(void* context)
 {
-    struct gracht_worker_context* workerContext = context;
-    struct gracht_message*        job;
-    struct gracht_worker*         worker;
+    struct gracht_worker_pool* pool = context;
+    struct gracht_message*     message;
     GRTRACE(GRSTR("worker_dowork: running"));
 
-    worker = workerContext->worker;
-    worker->state = WORKER_ALIVE;
-    while (1) {
-        mtx_lock(&worker->sync_object);
-        job = gr_queue_dequeue(&worker->job_queue);
-        if (!job) {
-            cnd_wait(&worker->signal, &worker->sync_object);
-            if (worker->state == WORKER_SHUTDOWN_REQUEST) {
-                worker->state = WORKER_SHUTDOWN;
-                mtx_unlock(&worker->sync_object);
-                break;
-            }
-
-            job = gr_queue_dequeue(&worker->job_queue);
-            // assert(job_header != NULL);
+    // The lock is held from each check to the wait, so no request and no message
+    // is missed in between. A wake can come without either of them.
+    mtx_lock(&pool->sync_object);
+    while (pool->state != WORKER_POOL_SHUTDOWN_REQUESTED) {
+        message = gr_queue_dequeue(&pool->messages);
+        if (!message) {
+            cnd_wait(&pool->signal, &pool->sync_object);
+            continue;
         }
-        mtx_unlock(&worker->sync_object);
+        mtx_unlock(&pool->sync_object);
 
-        // handle the job
         GRTRACE(GRSTR("worker_dowork: handling message"));
-        server_invoke_action(workerContext->server, job);
-        server_cleanup_message(workerContext->server, job);
-
-        // check again at exit of iteration
-        if (worker->state == WORKER_SHUTDOWN_REQUEST) {
-            worker->state = WORKER_SHUTDOWN;
-            break;
-        }
+        server_invoke_action(pool->server, message);
+        server_cleanup_message(pool->server, message);
+        mtx_lock(&pool->sync_object);
     }
+    mtx_unlock(&pool->sync_object);
     GRTRACE(GRSTR("worker_dowork: shutting down"));
-
-    job = gr_queue_dequeue(&worker->job_queue);
-    while (job) {
-        server_cleanup_message(workerContext->server, job);
-        job = gr_queue_dequeue(&worker->job_queue);
-    }
-
-    free(workerContext);
     return 0;
 }

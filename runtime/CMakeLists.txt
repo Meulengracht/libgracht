@@ -39,6 +39,7 @@ endif ()
 if (GRACHT_C_LINK_VALI)
     add_sources (
             link/vali-ipc/client.c
+            link/vali-ipc/queue.c
             link/vali-ipc/shared.c
             link/vali-ipc/server.c
     )
@@ -63,7 +64,6 @@ add_sources(
         server.c
         server_config.c
         shared.c
-        stack.c
         queue.c
         hashtable.c
         control.c

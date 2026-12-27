@@ -25,11 +25,6 @@
 #include <os/usched/job.h>
 #include <stdlib.h>
 
-struct handle_context {
-    struct gracht_server* server;
-    struct gracht_message* message;
-};
-
 struct gracht_worker_pool {
     struct gracht_server*  server;
 };
@@ -60,30 +55,12 @@ void gracht_worker_pool_destroy(struct gracht_worker_pool* pool)
 
 static void __handle_message(void* context, void* cancellationToken)
 {
-    struct handle_context* handleContext = context;
+    struct gracht_message* message = context;
     _CRT_UNUSED(cancellationToken);
     GRTRACE(GRSTR("__handle_message: handling message"));
-    if (handleContext == NULL) {
-        GRERROR(GRSTR("__handle_message: context was NULL, ran out of memory?"));
-        return;
-    }
 
-    server_invoke_action(handleContext->server, handleContext->message);
-    server_cleanup_message(handleContext->server, handleContext->message);
-    free(handleContext);
-}
-
-static struct handle_context* __handle_context_new(struct gracht_server* server, struct gracht_message* recvMessage)
-{
-    struct handle_context* context;
-
-    context = malloc(sizeof(struct handle_context));
-    if (context == NULL) {
-        return NULL;
-    }
-    context->server = server;
-    context->message = recvMessage;
-    return context;
+    server_invoke_action(message->server, message);
+    server_cleanup_message(message->server, message);
 }
 
 void gracht_worker_pool_dispatch(struct gracht_worker_pool* pool, struct gracht_message* recvMessage)
@@ -91,5 +68,15 @@ void gracht_worker_pool_dispatch(struct gracht_worker_pool* pool, struct gracht_
     if (!pool || !recvMessage) {
         return;
     }
-    usched_job_queue(__handle_message, __handle_context_new(pool->server, recvMessage));
+
+    // The message is the only argument the job needs, as it names its server.
+    if (usched_job_queue(__handle_message, recvMessage) != UUID_INVALID) {
+        return;
+    }
+
+    // No job will handle the request. Its client waits for an answer, and the
+    // receive pool has a fixed number of buffers, so neither may be forgotten.
+    GRERROR(GRSTR("gracht_worker_pool_dispatch: failed to queue a job for a message"));
+    server_report_error(recvMessage, ENOMEM);
+    server_cleanup_message(pool->server, recvMessage);
 }

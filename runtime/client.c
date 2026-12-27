@@ -1099,19 +1099,26 @@ int gracht_client_get_status_buffer(
 
 int gracht_client_status_finalize(gracht_client_t* client, struct gracht_buffer* buffer)
 {
+    int isReturned;
     GRTRACE(GRSTR("gracht_client_status_finalize()"));
     
-    if (!client) {
+    if (!client || !buffer) {
         errno = EINVAL;
         return -1;
     }
 
-    if (buffer->data) {
-        mtx_lock(&client->stream_pools_lock);
-        if (!gracht_stream_pool_registry_release(&client->stream_recv_pools, buffer->data)) {
-            gracht_buffer_pool_release(client->recv_pool, buffer->data);
-        }
-        mtx_unlock(&client->stream_pools_lock);
+    // Most answers come from the receive pool, which needs no lock. It refuses
+    // the others. Those come from a stream pool, and the list of these pools can
+    // grow while another thread reads it.
+    if (!buffer->data || gracht_buffer_pool_release(client->recv_pool, buffer->data)) {
+        return 0;
+    }
+
+    mtx_lock(&client->stream_pools_lock);
+    isReturned = gracht_stream_pool_registry_release(&client->stream_recv_pools, buffer->data);
+    mtx_unlock(&client->stream_pools_lock);
+    if (!isReturned) {
+        GRERROR(GRSTR("gracht_client: answer %p belongs to no pool"), (void*)buffer->data);
     }
     return 0;
 }

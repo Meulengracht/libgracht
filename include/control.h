@@ -46,6 +46,15 @@ void gracht_control_unsubscribe_invocation(const struct gracht_message* message,
 int gracht_control_event_error_single(gracht_server_t* server, const gracht_conn_t client, const uint32_t messageId, const int errorCode);
 int gracht_control_event_error_all(gracht_server_t* server, const uint32_t messageId, const int errorCode);
 
+/**
+ * @brief Writes a complete error event into a buffer. A link sends it itself, for
+ * a message that it could not deliver.
+ * @param buffer Buffer with room for the event. Its error is set when it is too small.
+ * @param messageId ID of the request that failed.
+ * @param errorCode The errno value that tells why.
+ */
+void gracht_control_write_error(gracht_buffer_t* buffer, const uint32_t messageId, const int errorCode);
+
 // Client part of the internal control protocol
 void gracht_control_error_invocation(gracht_client_t* client, const uint32_t messageId, const int errorCode);
 

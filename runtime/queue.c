@@ -36,9 +36,9 @@ int gr_queue_construct(struct gr_queue* queue, unsigned int capacity)
         return -1;
     }
 
-    queue->capacity      = capacity;
-    queue->dequeue_index = 0;
-    queue->queue_index   = 0;
+    queue->capacity    = capacity;
+    queue->first_index = 0;
+    queue->count       = 0;
     return 0;
 }
 
@@ -51,15 +51,9 @@ void gr_queue_destroy(struct gr_queue* queue)
     free(queue->elements);
 }
 
-static inline int capacity_remaining(struct gr_queue* queue)
-{
-    // return the remaining capacity, which is the current number of queued elements
-    // subtracted from the capacity of the queue
-    return queue->capacity - (queue->queue_index - queue->dequeue_index);
-}
-
 int gr_queue_enqueue(struct gr_queue* queue, void* pointer)
 {
+    unsigned int until_end;
     unsigned int index;
 
     if (!queue || !pointer) {
@@ -67,30 +61,39 @@ int gr_queue_enqueue(struct gr_queue* queue, void* pointer)
         return -1;
     }
 
-    if (!capacity_remaining(queue)) {
+    if (queue->count == queue->capacity) {
         errno = ENOENT;
         return -1;
     }
 
-    index = (queue->queue_index++) % queue->capacity;
+    // The free slot lies count slots behind the first pointer. Behind the last slot
+    // the ring goes on with the first one.
+    until_end = queue->capacity - queue->first_index;
+    index     = queue->count < until_end ? queue->first_index + queue->count : queue->count - until_end;
     queue->elements[index] = (uintptr_t)pointer;
+    queue->count++;
     return 0;
 }
 
 void* gr_queue_dequeue(struct gr_queue* queue)
 {
-    unsigned int index;
+    void* pointer;
 
     if (!queue) {
         errno = EINVAL;
         return NULL;
     }
 
-    if (queue->dequeue_index == queue->queue_index) {
+    if (!queue->count) {
         errno = ENOENT;
         return NULL;
     }
 
-    index = (queue->dequeue_index++) % queue->capacity;    
-    return (void*)queue->elements[index];
+    pointer = (void*)queue->elements[queue->first_index];
+    queue->first_index++;
+    if (queue->first_index == queue->capacity) {
+        queue->first_index = 0;
+    }
+    queue->count--;
+    return pointer;
 }

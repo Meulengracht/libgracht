@@ -23,6 +23,7 @@
 #include <errno.h>
 #include "aio.h"
 #include "buffer_pool.h"
+#include "gatomic.h"
 #include "stream_pool_registry.h"
 #include "logging.h"
 #include "gracht/server.h"
@@ -31,12 +32,15 @@
 #include "utils.h"
 #include "server_private.h"
 #include "hashtable.h"
-#include "stack.h"
 #include "control.h"
 #include <stdlib.h>
 #include <string.h>
 
 #define GRACHT_SERVER_MAX_LINKS 4
+
+// The number of buffers in the send pool. One execution unit uses one of them at
+// a time, as a send never waits. The rest is room for more units.
+#define GRACHT_SERVER_SEND_BUFFERS 8
 
 #define GRACHT_CLIENT_FLAG_STREAM  0x1
 #define GRACHT_CLIENT_FLAG_CLEANUP 0x2
@@ -71,11 +75,13 @@ enum server_state {
 };
 
 typedef struct gracht_server {
-    enum server_state              state;
+    // An enum server_state. Any thread can request the shutdown, so the state is
+    // atomic, and it only changes through __change_state once the server runs.
+    atomic_intptr_t                state;
     struct server_operations*      ops;
     struct gracht_server_callbacks callbacks;
     struct gracht_worker_pool*     worker_pool;
-    struct stack                   buffer_stack;
+    struct gracht_buffer_pool*     send_pool;
     size_t                         allocation_size;
     size_t                         stream_buffer_size;
     size_t                         stream_buffer_count;
@@ -139,6 +145,19 @@ static int      server_protocol_uses_stream_pool(struct gracht_server*, uint16_t
 
 static int configure_server(struct gracht_server*, gracht_server_configuration_t*);
 
+static int __is_running(struct gracht_server* server)
+{
+    return atomic_load(&server->state) == RUNNING;
+}
+
+// Moves the server from one state to another in one step. Returns 0 and changes
+// nothing when the server is in a different state than from.
+static int __change_state(struct gracht_server* server, enum server_state from, enum server_state to)
+{
+    intptr_t expected = from;
+    return atomic_compare_exchange_strong(&server->state, &expected, to);
+}
+
 static int server_protocol_uses_stream_pool(struct gracht_server* server, uint16_t protocolId)
 {
     struct gracht_protocol* protocol;
@@ -157,6 +176,7 @@ int gracht_server_create(gracht_server_configuration_t* config, gracht_server_t*
 {
     gracht_server_t* server;
     int              status;
+    int              error;
 
     if (!config || !serverOut) {
         errno = EINVAL;
@@ -174,8 +194,21 @@ int gracht_server_create(gracht_server_configuration_t* config, gracht_server_t*
 
     status = configure_server(server, config);
     if (status) {
+        // The caller gets the errno of the step that failed. The log and the calls
+        // below can change it.
+        error = errno;
         GRERROR(GRSTR("gracht_server_start: invalid configuration provided"));
+
+        // The workers know the server, so they stop before anything else is freed.
+        // The receive buffers are made in the last step, so there are none here.
+        gracht_worker_pool_destroy(server->worker_pool);
+        gracht_buffer_pool_destroy(server->send_pool);
+        if (server->set_handle != GRACHT_HANDLE_INVALID && !server->set_handle_provided) {
+            gracht_aio_destroy(server->set_handle);
+        }
+        mtx_destroy(&server->stream_pools_lock);
         free(server);
+        errno = error;
         return -1;
     }
 
@@ -185,10 +218,9 @@ int gracht_server_create(gracht_server_configuration_t* config, gracht_server_t*
     mtx_init(&server->subscriptions_lock, mtx_plain);
     gr_hashtable_construct(&server->protocols, 0, sizeof(struct gracht_protocol), protocol_hash, protocol_cmp);
     gr_hashtable_construct(&server->clients, 0, sizeof(struct client_wrapper), client_hash, client_cmp);
-    stack_construct(&server->buffer_stack, 8);
 
     // everything is set up - update state before registering control protocol
-    server->state = RUNNING;
+    atomic_store(&server->state, RUNNING);
 
     gracht_server_register_protocol(server, &gracht_control_server_protocol);
 
@@ -220,6 +252,13 @@ static int configure_server(struct gracht_server* server, gracht_server_configur
     // 512 bytes for context data
     server->allocation_size = configuration->max_message_size + 512;
 
+    // The workers are not running yet, so a failure here has no thread to stop.
+    status = gracht_buffer_pool_create(server->allocation_size, GRACHT_SERVER_SEND_BUFFERS, &server->send_pool);
+    if (status) {
+        GRERROR(GRSTR("configure_server: failed to create the send buffer pool"));
+        return -1;
+    }
+
     // handle the worker count, if the worker count is not provided we do not use
     // the dispatcher, but instead handle single-threaded.
     if (configuration->server_workers > 1) {
@@ -235,7 +274,7 @@ static int configure_server(struct gracht_server* server, gracht_server_configur
 
     // handle the max message size override, otherwise we default to our default value.
     if (configuration->server_workers > 1) {
-        bufferCount = (size_t)configuration->server_workers * 32;
+        bufferCount = (size_t)configuration->server_workers * SERVER_MESSAGES_PER_WORKER;
         status      = gracht_buffer_pool_create(server->allocation_size, bufferCount, &server->recv_pool);
         if (status) {
             GRERROR(GRSTR("configure_server: failed to create the receive buffer pool"));
@@ -245,6 +284,7 @@ static int configure_server(struct gracht_server* server, gracht_server_configur
         server->recv_buffer = malloc(server->allocation_size);
         if (!server->recv_buffer) {
             GRERROR(GRSTR("configure_server: failed to allocate memory for incoming messages"));
+            errno = ENOMEM;
             return -1;
         }
     }
@@ -268,7 +308,7 @@ int gracht_server_add_link(gracht_server_t* server, struct gracht_link* link)
         return -1;
     }
 
-    if (server->state != RUNNING) {
+    if (!__is_running(server)) {
         errno = EPERM;
         return -1;
     }
@@ -445,11 +485,7 @@ static struct gracht_message* get_in_buffer_mt(struct gracht_server* server, uin
 
 static void put_message_mt(struct gracht_server* server, struct gracht_message* message)
 {
-    mtx_lock(&server->stream_pools_lock);
-    if (!gracht_stream_pool_registry_release(&server->stream_recv_pools, message)) {
-        gracht_buffer_pool_release(server->recv_pool, message);
-    }
-    mtx_unlock(&server->stream_pools_lock);
+    server_cleanup_message(server, message);
 }
 
 static int handle_packet(struct gracht_server* server, struct gracht_link* link)
@@ -480,7 +516,9 @@ static int handle_packet(struct gracht_server* server, struct gracht_link* link)
 
     message = server->ops->get_incoming_buffer(server, streamMessageSize);
     if (!message) {
-        GRERROR(GRSTR("handle_packet ran out of receiving buffers"));
+        // The message stays in the link, so the caller can try again when a
+        // handler has freed a buffer. This is not logged, as each try would
+        // add a line.
         errno = ENOMEM;
         return -1;
     }
@@ -593,15 +631,15 @@ static int handle_client_event(struct gracht_server* server, gracht_conn_t handl
 
 static int gracht_server_shutdown(gracht_server_t* server)
 {
-    void* buffer;
-    int   i;
+    int i;
     GRTRACE(GRSTR("gracht_server_shutdown()"));
 
-    if (server->state == SHUTDOWN) {
+    // Both callers come here after a shutdown was requested. Only the first of
+    // them may free the server.
+    if (!__change_state(server, SHUTDOWN_REQUESTED, SHUTDOWN)) {
         errno = EALREADY;
         return -1;
     }
-    server->state = SHUTDOWN;
     
     // destroy all our workers
     if (server->worker_pool) {
@@ -626,14 +664,8 @@ static int gracht_server_shutdown(gracht_server_t* server)
         gracht_aio_destroy(server->set_handle);
     }
 
-    // iterate all our serializer buffers and destroy them
-    buffer = stack_pop(&server->buffer_stack);
-    while (buffer) {
-        free(buffer);
-        buffer = stack_pop(&server->buffer_stack);
-    }
-
     // destroy all our allocated resources
+    gracht_buffer_pool_destroy(server->send_pool);
     if (server->recv_pool) {
         gracht_buffer_pool_destroy(server->recv_pool);
     }
@@ -645,7 +677,6 @@ static int gracht_server_shutdown(gracht_server_t* server)
         free(server->recv_buffer);
     }
 
-    stack_destroy(&server->buffer_stack);
     gr_hashtable_destroy(&server->protocols);
     gr_hashtable_destroy(&server->clients);
     mtx_destroy(&server->stream_pools_lock);
@@ -663,12 +694,9 @@ void gracht_server_request_shutdown(gracht_server_t* server)
         return;
     }
 
-    if (server->state != RUNNING) {
+    if (!__change_state(server, RUNNING, SHUTDOWN_REQUESTED)) {
         errno = EPERM;
-        return;
     }
-    
-    server->state = SHUTDOWN_REQUESTED;
 }
 
 void server_invoke_action(struct gracht_server* server, struct gracht_message* recvMessage)
@@ -715,20 +743,44 @@ void server_invoke_action(struct gracht_server* server, struct gracht_message* r
 
 void server_cleanup_message(struct gracht_server* server, struct gracht_message* recvMessage)
 {
-    if (!server || !recvMessage) {
+    int isReturned;
+
+    // The receive buffer of a server without workers belongs to no pool.
+    if (!server || !recvMessage || recvMessage == server->recv_buffer) {
+        return;
+    }
+
+    // Most messages come from the receive pool, which needs no lock. It refuses
+    // the others. Those come from a stream pool, and the list of these pools can
+    // grow while another thread reads it.
+    if (gracht_buffer_pool_release(server->recv_pool, recvMessage)) {
         return;
     }
 
     mtx_lock(&server->stream_pools_lock);
-    if (!gracht_stream_pool_registry_release(&server->stream_recv_pools, recvMessage) && server->recv_pool) {
-        gracht_buffer_pool_release(server->recv_pool, recvMessage);
-    }
+    isReturned = gracht_stream_pool_registry_release(&server->stream_recv_pools, recvMessage);
     mtx_unlock(&server->stream_pools_lock);
+    if (!isReturned) {
+        GRERROR(GRSTR("server_cleanup_message: message %p belongs to no pool"), (void*)recvMessage);
+    }
+}
+
+void server_report_error(const struct gracht_message* message, int error)
+{
+    uint32_t messageId = __gracht_read_u32(&message->payload[message->index + MSG_INDEX_ID]);
+    int      status;
+
+    status = gracht_control_event_error_single(message->server, message->client, messageId, error);
+    if (status) {
+        GRERROR(GRSTR("gracht_server: failed to report error %i of request %u to client %" F_CONN_T ": %i"),
+                error, messageId, message->client, errno);
+    }
 }
 
 int gracht_server_handle_event(gracht_server_t* server, gracht_conn_t handle, unsigned int events)
 {
     struct gracht_link* link;
+    intptr_t            state;
 
     if (!server) {
         errno = EINVAL;
@@ -736,8 +788,9 @@ int gracht_server_handle_event(gracht_server_t* server, gracht_conn_t handle, un
     }
 
     // assert current state, and cleanup if state is request shutdown
-    if (server->state != RUNNING) {
-        if (server->state == SHUTDOWN_REQUESTED) {
+    state = atomic_load(&server->state);
+    if (state != RUNNING) {
+        if (state == SHUTDOWN_REQUESTED) {
             gracht_server_shutdown(server);
         }
         errno = EPIPE;
@@ -768,13 +821,13 @@ int gracht_server_main_loop(gracht_server_t* server)
         return -1;
     }
 
-    if (server->state != RUNNING) {
+    if (!__is_running(server)) {
         errno = EPERM;
         return -1;
     }
 
     GRTRACE(GRSTR("gracht_server: started..."));
-    while (server->state == RUNNING) {
+    while (__is_running(server)) {
         GRTRACE(GRSTR("gracht_server: waiting for events..."));
         int num_events = gracht_io_wait(server->set_handle, &events[0], 32);
         GRTRACE(GRSTR("gracht_server: %i events received!"), num_events);
@@ -801,7 +854,9 @@ int gracht_server_get_buffer(gracht_server_t* server, gracht_buffer_t* buffer)
         return -1;
     }
 
-    data = stack_pop(&server->buffer_stack);
+    // When every buffer of the pool is in use, this message gets one of its own.
+    // __release_send_buffer frees it.
+    data = gracht_buffer_pool_acquire(server->send_pool);
     if (!data) {
         data = malloc(server->allocation_size);
         if (!data) {
@@ -866,15 +921,25 @@ int gracht_server_get_stream_buffer_sized(gracht_server_t* server, uint32_t requ
     return 0;
 }
 
+// Returns a buffer after a send or in place of one. This keeps errno, as the callers
+// report the error of the send with it, and free can change it.
 static void __release_send_buffer(gracht_server_t* server, void* data, int stream)
 {
+    int error = errno;
+
     if (stream) {
         mtx_lock(&server->stream_pools_lock);
         gracht_stream_pool_registry_release(&server->stream_send_pools, data);
         mtx_unlock(&server->stream_pools_lock);
-    } else {
-        stack_push(&server->buffer_stack, data);
+    } else if (!gracht_buffer_pool_release(server->send_pool, data)) {
+        if (gracht_buffer_pool_owns(server->send_pool, data)) {
+            GRERROR(GRSTR("gracht_server: %p is not the start of a send buffer"), data);
+        } else {
+            // The pool was empty, so gracht_server_get_buffer allocated this one.
+            free(data);
+        }
     }
+    errno = error;
 }
 
 static int __server_respond(struct gracht_message* messageContext, gracht_buffer_t* message, int stream)
@@ -908,9 +973,7 @@ static int __server_respond(struct gracht_message* messageContext, gracht_buffer
         link = get_link_by_conn(messageContext->server, messageContext->link);
         if (!link) {
             errno = ENODEV;
-            if (stream) {
-                __release_send_buffer(messageContext->server, message->data, stream);
-            }
+            __release_send_buffer(messageContext->server, message->data, stream);
             return -1;
         }
         status = link->ops.server.send(link, messageContext, message);
@@ -1025,7 +1088,7 @@ int gracht_server_register_protocol(gracht_server_t* server, gracht_protocol_t* 
         return -1;
     }
     
-    if (server->state != RUNNING) {
+    if (!__is_running(server)) {
         errno = EPERM;
         return -1;
     }
@@ -1048,7 +1111,7 @@ void gracht_server_unregister_protocol(gracht_server_t* server, gracht_protocol_
         return;
     }
 
-    if (server->state != RUNNING) {
+    if (!__is_running(server)) {
         errno = EPERM;
         return;
     }
@@ -1065,7 +1128,7 @@ gracht_handle_t gracht_server_get_aio_handle(gracht_server_t* server)
         return GRACHT_HANDLE_INVALID;
     }
 
-    if (server->state != RUNNING) {
+    if (!__is_running(server)) {
         errno = EPERM;
         return GRACHT_HANDLE_INVALID;
     }
@@ -1233,16 +1296,9 @@ static int client_is_subscribed(struct gracht_server* server, struct gracht_serv
 // the only way the client can learn about it.
 static void __report_subscription_failure(const struct gracht_message* message, uint16_t protocol, int error)
 {
-    uint32_t messageId = __gracht_read_u32(&message->payload[message->index + MSG_INDEX_ID]);
-    int      status;
-
     GRERROR(GRSTR("gracht_server: failed to change subscription of client %" F_CONN_T " for protocol %u: %i"),
             message->client, protocol, error);
-    status = gracht_control_event_error_single(message->server, message->client, messageId, error);
-    if (status) {
-        GRERROR(GRSTR("gracht_server: failed to report the subscription error to client %" F_CONN_T ": %i"),
-                message->client, errno);
-    }
+    server_report_error(message, error);
 }
 
 // Server control protocol implementation

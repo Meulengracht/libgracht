@@ -53,7 +53,30 @@ struct gracht_link_vali;
 GRACHTAPI int  gracht_link_vali_create(struct gracht_link_vali** linkOut);
 GRACHTAPI void gracht_link_vali_set_listen(struct gracht_link_vali* link, int listen);
 GRACHTAPI void gracht_link_vali_set_address(struct gracht_link_vali* link, IPCAddress_t*);
-GRACHTAPI void gracht_link_vali_set_send_timeout(struct gracht_link_vali* link, uint32_t milliseconds);
+
+/**
+ * What a send on a link does when the receiver has no room for the message. No
+ * send waits for the receiver.
+ */
+enum gracht_link_vali_send_mode {
+    // The link keeps the message and sends it when there is room. The messages
+    // to one receiver keep their order. A send fails when too many messages for
+    // the receiver wait already. This is the default.
+    GRACHT_LINK_VALI_SEND_QUEUE,
+
+    // The send fails at once, and the caller sends again. This is for a protocol
+    // that repeats lost messages by itself.
+    GRACHT_LINK_VALI_SEND_NO_WAIT
+};
+
+/**
+ * @brief Sets what a send does when the receiver has no room. Must be called
+ * before the link sends its first message. The mode of a server link is also
+ * the mode of its clients.
+ * @param link The link to configure.
+ * @param mode The mode of all sends on the link.
+ */
+GRACHTAPI void gracht_link_vali_set_send_mode(struct gracht_link_vali* link, enum gracht_link_vali_send_mode mode);
 
 // OS API
 struct sockaddr_storage;
