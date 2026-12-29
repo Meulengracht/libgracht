@@ -20,9 +20,9 @@ endmacro()
 
 macro (add_vali_link_targets)
     if (VALI_BUILD)
-        target_link_libraries(${ARGV0} libc-api libos-api libddk)
+        target_link_libraries(${ARGV0} libc-api libos-api)
     else ()
-        target_link_libraries(${ARGV0} ValiDDK::libddk)
+        target_link_libraries(${ARGV0} ValiDDK::ddk-system)
     endif ()
 endmacro ()
 
